@@ -1509,6 +1509,111 @@ void CheckHeapDccEpochFilters(GraphicContext& graphics, uint64_t address, uint64
 	finish(layout.value);
 }
 
+void CheckHeapAliasedActiveDcc(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	auto renderer = std::make_unique<RenderContext>(graphics);
+	renderer->MapMemory(address, bytes);
+	auto processor = std::make_unique<CommandProcessor>(*renderer, 0);
+	processor->Reset();
+	auto& scheduler = renderer->GetCommandScheduler();
+	scheduler.Begin(processor->GetCtx(), processor->GetUcfg(), processor->GetShCtx());
+	auto&      heap     = renderer->GetImageHeap();
+	auto&      executor = renderer->GetRenderExecutor();
+	auto&      textures = renderer->GetTextureCache();
+	auto&      buffers  = renderer->GetBufferCache();
+	const auto finish   = [&](vk::PipelineLayout layout) {
+		scheduler.Finish();
+		if (layout) graphics.device.destroyPipelineLayout(layout);
+		renderer->UnmapMemory(address, bytes);
+	};
+	const auto base = (address + 0xffffu) & ~uint64_t {0xffffu};
+	if (base + 0x30000u > address + bytes) {
+		Check(false, "aliased active dcc: guest mapping holds aliased DCC and overlap images");
+		finish(nullptr);
+		return;
+	}
+	const auto                data     = base;
+	const auto                metadata = base + 0x20000u;
+	std::array<uint8_t, 4096> codes {};
+	Libs::LibKernel::Memory::WriteBacking(metadata, codes.data(), codes.size());
+	buffers.InvalidateMemory(metadata, codes.size());
+	std::vector<IR::DescriptorValue> values(2);
+	values[0] = HeapTexture(data);
+	values[0].dwords[2] |= (127u << 0u) | (127u << 14u);
+	values[0].dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+	values[0].dwords[6] = (1u << 21u) | static_cast<uint32_t>((metadata >> 8u) << 24u);
+	values[0].dwords[7] = static_cast<uint32_t>(metadata >> 16u);
+	values[1]           = HeapTexture(data + 0x1000u);
+	IR::ImageResource root;
+	root.dimension   = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	const auto empty = graphics.device.createDescriptorSetLayout({});
+	if (empty.result != vk::Result::eSuccess) {
+		Check(false, "aliased active dcc: empty descriptor set layout");
+		finish(nullptr);
+		return;
+	}
+	const vk::DescriptorSetLayout sets[] {empty.value, graphics.image_heap_layout};
+	const auto layout = graphics.device.createPipelineLayout({.setLayoutCount = 2u, .pSetLayouts = sets});
+	graphics.device.destroyDescriptorSetLayout(empty.value);
+	if (layout.result != vk::Result::eSuccess) {
+		Check(false, "aliased active dcc: pipeline layout");
+		finish(nullptr);
+		return;
+	}
+	const auto dispatch = [&] {
+		IR::ImageHeapView view;
+		heap.BeginDraw();
+		const bool admitted = heap.AcquireList({.owner = &values, .root = &root, .values = values}, view);
+		heap.Rebind(executor);
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+		return admitted;
+	};
+	Check(dispatch(), "aliased active dcc: the heap admits the DCC image and overlapping alias");
+	const auto dcc_id   = ImageHeapTestAccess::BoundImage(heap, values[0]);
+	const auto alias_id = ImageHeapTestAccess::BoundImage(heap, values[1]);
+	Check(static_cast<bool>(dcc_id) && static_cast<bool>(alias_id) && dcc_id != alias_id,
+	      "aliased active dcc: overlapping descriptor binds as a distinct cached image");
+	if (!dcc_id || !alias_id || dcc_id == alias_id) {
+		finish(layout.value);
+		return;
+	}
+	auto& dcc_image = textures.GetImage(dcc_id);
+	dcc_image.MarkGpuModified();
+	(void)dcc_image.GetBarriers(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderStorageWrite,
+	                            vk::PipelineStageFlagBits2::eComputeShader, std::nullopt);
+	Check(dispatch(), "aliased active dcc: GPU-written aliased DCC image enters m_dcc_active");
+	Check(ImageHeapTestAccess::DccActiveCount(heap) >= 1u,
+	      "aliased active dcc: aliased DCC image stays in m_dcc_active");
+	const auto steady_checks_before   = ImageHeapTestAccess::DccChecks(heap);
+	const auto steady_resolves_before = ImageHeapTestAccess::Resolves(heap);
+	constexpr uint32_t Rebinds        = 32u;
+	bool               admitted       = true;
+	for (uint32_t i = 0; i < Rebinds; ++i) admitted = dispatch() && admitted;
+	const auto steady_checks   = ImageHeapTestAccess::DccChecks(heap) - steady_checks_before;
+	const auto steady_resolves = ImageHeapTestAccess::Resolves(heap) - steady_resolves_before;
+	Check(admitted, "aliased active dcc: steady rebinds keep their heap view");
+	Check(steady_checks == 0u, "aliased active dcc: repeated unchanged rebinds re-check none");
+	Check(steady_resolves == 0u, "aliased active dcc: repeated unchanged rebinds resolve none");
+	auto& alias_image = textures.GetImage(alias_id);
+	alias_image.MarkGpuModified();
+	alias_image.ContentChanged();
+	++alias_image.write_count;
+	const auto alias_checks_before   = ImageHeapTestAccess::DccChecks(heap);
+	const auto alias_resolves_before = ImageHeapTestAccess::Resolves(heap);
+	Check(dispatch(), "aliased active dcc: dispatch after overlapping alias mutation keeps heap view");
+	const auto alias_checks   = ImageHeapTestAccess::DccChecks(heap) - alias_checks_before;
+	const auto alias_resolves = ImageHeapTestAccess::Resolves(heap) - alias_resolves_before;
+	Check(alias_checks >= 1u && alias_resolves >= 1u,
+	      "aliased active dcc: modifying an overlapping alias invalidates the stamp");
+	const auto post_checks_before   = ImageHeapTestAccess::DccChecks(heap);
+	const auto post_resolves_before = ImageHeapTestAccess::Resolves(heap);
+	Check(dispatch(), "aliased active dcc: unchanged dispatch after alias mutation keeps heap view");
+	const auto post_checks   = ImageHeapTestAccess::DccChecks(heap) - post_checks_before;
+	const auto post_resolves = ImageHeapTestAccess::Resolves(heap) - post_resolves_before;
+	Check(post_checks == 0u && post_resolves == 0u,
+	      "aliased active dcc: stamp refreshes cleanly after alias re-resolve");
+	finish(layout.value);
+}
+
 void CheckHeapDccEpoch(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
 	{
 		RenderContext renderer(graphics);
@@ -1644,6 +1749,7 @@ void CheckHeapDccEpoch(GraphicContext& graphics, uint64_t address, uint64_t byte
 	}
 	CheckHeapMultiViewDcc(graphics, address, bytes);
 	CheckHeapDccEpochFilters(graphics, address, bytes);
+	CheckHeapAliasedActiveDcc(graphics, address, bytes);
 }
 
 void CheckHeapSlotBarriers(GraphicContext& graphics, uint64_t address, uint64_t bytes) {

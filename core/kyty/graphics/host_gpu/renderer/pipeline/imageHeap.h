@@ -191,9 +191,21 @@ private:
 	};
 
 	struct DccStamp {
+		static constexpr size_t MaxDccStampAliases = 16;
+		struct AliasStamp {
+			ImageId  id {};
+			uint64_t serial       = 0;
+			uint64_t content      = 0;
+			uint64_t uploads      = 0;
+			uint64_t writes       = 0;
+			bool     has_gpu      = false;
+			bool     is_target    = false;
+			bool     shader_write = false;
+		};
 		ImageId  image;
 		uint64_t content   = 0;
 		uint64_t uploads   = 0;
+		uint64_t writes    = 0;
 		uint64_t gpu       = 0;
 		uint64_t clears    = 0;
 		uint64_t metas     = 0;
@@ -201,8 +213,10 @@ private:
 		uint64_t cpu       = 0;
 		uint64_t gc        = 0;
 		uint32_t frame     = 0;
-		bool     hot_pages = false;
-		bool     valid     = false;
+		std::array<AliasStamp, MaxDccStampAliases> aliases {};
+		uint8_t  alias_count = 0;
+		bool     hot_pages   = false;
+		bool     valid       = false;
 	};
 
 	struct DccEntry {
@@ -455,6 +469,7 @@ private:
 	};
 	Discovery RecordDiscovery(uint32_t index, const TextureCache::ImageDesc& desc, ImageId image,
 	                   uint64_t mappings, uint64_t backing);
+	bool     DiscoveryRangeUnchanged(Discovery& last, RangeEpochCache* epoch_cache = nullptr);
 	bool     RangeUnchanged(Discovery& last, RangeEpochCache* epoch_cache = nullptr);
 	bool     ReuseDcc(DccEntry& entry, bool& settled, bool& watched, RangeEpochCache* epoch_cache = nullptr);
 	[[nodiscard]] uint64_t CpuEpochOf(const Discovery& last);
