@@ -107,6 +107,7 @@ private:
 		uint64_t sequence = 0;
 	};
 	std::shared_ptr<RegisterRead> m_register_read;
+	uint64_t                  m_packet_wait_sequence = 0;
 	std::vector<BufferCursor> m_buffer_stack;
 	BufferCursor              m_next_buffer;
 	bool                      m_chain         = false;
@@ -241,6 +242,7 @@ private:
 	bool RewindSkipsLabelDrain(const Pm4Execution& execution, const uint32_t* packet);
 	uint64_t FetchSequence(uint64_t address, uint64_t size, uint64_t sequence);
 	[[nodiscard]] const uint32_t* TryReadCleanPacketBacking(const uint32_t* packet, uint64_t bytes) const;
+	[[nodiscard]] uint64_t PacketBackingWaitSequence(const uint32_t* packet, uint64_t bytes) const;
 	bool TryDeferLabelWrite(GpuGuestWrite write, GpuWriteSource source, bool repeat_word = false);
 	bool TryDeferDmaCopy(uint64_t dst_addr, uint8_t src_sel, uint64_t src_addr, uint32_t bytes);
 	void ExecuteWriteData(uint32_t* dst, const uint32_t* src, uint32_t dw_num, bool write_one_address);
