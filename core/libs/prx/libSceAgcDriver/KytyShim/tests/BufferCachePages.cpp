@@ -1014,6 +1014,74 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 			renderer.UnmapMemory(label_pages, 2 * Page);
 		}
 	}
+	if (failures == 0) {
+		const auto p0      = BlockAt(address, 2) + 10 * Page;
+		const auto p_next  = p0 + Page;
+		const auto p_other = p0 + 64u * Page;
+		const char* err    = nullptr;
+		const auto b0      = ((p0 >> 12u) ^ (p0 >> 24u)) & 4095u;
+		const auto b_other = ((p_other >> 12u) ^ (p_other >> 24u)) & 4095u;
+		if (b0 == b_other) {
+			err = "disjoint guest-write filter test pages collided in the hash table";
+		}
+		if (err == nullptr) {
+			std::vector<uint32_t> order;
+			order.reserve(48);
+			const uint64_t tick = scheduler.CurrentTick();
+			for (uint32_t i = 0; i < 48u; ++i) {
+				scheduler.DeferPriorityOperation([&order, i] { order.push_back(i); }, p0, 4u);
+			}
+			if (!scheduler.MayOverlapGuestWrite(p0, 4u) ||
+			    scheduler.MayOverlapGuestWrite(p_other, 4u) ||
+			    !scheduler.HasPendingGuestOperations(p0, 4u) ||
+			    scheduler.HasPendingGuestOperations(p_other, 4u)) {
+				err = "guest-write page filter gave wrong overlap result for queued single-page ops";
+			}
+			scheduler.Flush();
+			scheduler.WaitPriorityOperations(tick);
+			if (err == nullptr) {
+				bool ordered = order.size() == 48u;
+				for (uint32_t i = 0; ordered && i < 48u; ++i) {
+					ordered = order[i] == i;
+				}
+				if (!ordered) {
+					err = "guest-write filter did not execute all 48 callbacks in order";
+				} else if (scheduler.MayOverlapGuestWrite(p0, 4u) ||
+				           scheduler.HasPendingGuestOperations(p0, 4u)) {
+					err = "guest-write page filter stayed set after draining single-page ops";
+				}
+			}
+		}
+		if (err == nullptr) {
+			const uint64_t wide_tick = scheduler.CurrentTick();
+			scheduler.DeferPriorityOperation([] {}, p0, 70u * Page);
+			if (!scheduler.MayOverlapGuestWrite(p_other, 4u) ||
+			    !scheduler.MayOverlapGuestWrite(p0, 4u)) {
+				err = "wide guest write did not enable filter fallback";
+			}
+			scheduler.Flush();
+			scheduler.WaitPriorityOperations(wide_tick);
+			if (err == nullptr && scheduler.MayOverlapGuestWrite(p_other, 4u)) {
+				err = "wide guest write did not clear filter fallback after drain";
+			}
+		}
+		if (err == nullptr) {
+			const uint64_t cross_tick = scheduler.CurrentTick();
+			scheduler.DeferPriorityOperation([] {}, p0 + Page - 4u, 8u);
+			if (!scheduler.MayOverlapGuestWrite(p0, 4u) ||
+			    !scheduler.MayOverlapGuestWrite(p_next, 4u) ||
+			    scheduler.MayOverlapGuestWrite(p_other, 4u)) {
+				err = "cross-page guest write did not mark both spanned pages";
+			}
+			scheduler.Flush();
+			scheduler.WaitPriorityOperations(cross_tick);
+			if (err == nullptr &&
+			    (scheduler.MayOverlapGuestWrite(p0, 4u) || scheduler.MayOverlapGuestWrite(p_next, 4u))) {
+				err = "cross-page guest write did not clear both spanned pages after drain";
+			}
+		}
+		failures += Report(err);
+	}
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);
 	scheduler.WaitPriorityOperations(last);
