@@ -10,6 +10,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -117,7 +118,8 @@ public:
 
 	[[nodiscard]] bool Enabled() const noexcept { return m_pool != nullptr; }
 
-	void Dump(CommandScheduler& scheduler, uint64_t address);
+	void Dump(CommandScheduler& scheduler, uint64_t address,
+	          std::optional<bool> gpu_dirty = std::nullopt);
 	void OnBeginRendering(const CommandRecorder& recorder);
 	void OnEndRendering(const CommandRecorder& recorder);
 	void OnFrame();
@@ -134,6 +136,9 @@ public:
 	[[nodiscard]] uint64_t ResetCalls() const {
 		std::lock_guard lock(m_mutex);
 		return m_reset_calls;
+	}
+	[[nodiscard]] uint64_t DumpLockCount() const noexcept {
+		return m_dump_locks.load(std::memory_order_acquire);
 	}
 #if defined(ANYPS5_KYTY)
 	[[nodiscard]] uint64_t LastPendingDumpTick() const {
@@ -206,6 +211,7 @@ private:
 	uint32_t                    m_active_slot  = 0;
 	uint64_t                    m_frame        = 0;
 	mutable std::mutex          m_mutex;
+	std::atomic<uint64_t>       m_dump_locks {0};
 	OcclusionCounters::Segments m_segments;
 	uint64_t                    m_total = 0;
 	std::deque<PendingDump>     m_pending;
