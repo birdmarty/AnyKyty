@@ -1072,17 +1072,41 @@ const char* ProbeOcclusionBatchedPublishAndReset(GraphicContext& graphics) {
 		Require(queries.Enabled(), "the test needs an occlusion query pool");
 
 		const uint64_t pub_before   = queries.PublishCalls();
+		const uint64_t locks_before = queries.DumpLockCount();
 		const uint64_t reset_before = queries.ResetCalls();
 		for (uint32_t i = 0; i < DumpCount; ++i) {
 			const auto recorder = scheduler.Current().Handle();
 			queries.OnBeginRendering(recorder);
 			queries.OnEndRendering(recorder);
-			queries.Dump(scheduler, base + uint64_t {i} * SlotStride);
+			if (i == 0u) {
+				queries.Dump(scheduler, base + uint64_t {i} * SlotStride, true);
+			} else if ((i & 1u) == 0u) {
+				queries.Dump(scheduler, base + uint64_t {i} * SlotStride);
+			} else {
+				queries.Dump(scheduler, base + uint64_t {i} * SlotStride, false);
+			}
+		}
+		{
+			auto&       render_buf = scheduler.Current();
+			RenderState empty_state {};
+			empty_state.width  = 16u;
+			empty_state.height = 16u;
+			render_buf.BeginRendering(empty_state);
+			queries.Dump(scheduler, base, false);
+			scheduler.DeferPriorityOperation([] {}, base + SlotStride * 4u, sizeof(uint64_t));
+			queries.Dump(scheduler, base + SlotStride, false);
+			render_buf.EndRendering();
 		}
 		const auto tick = scheduler.CurrentTick();
 		scheduler.Flush();
 		WaitForTick(scheduler, tick);
-		const uint64_t pub_delta = queries.PublishCalls() - pub_before;
+		const uint64_t pub_delta   = queries.PublishCalls() - pub_before;
+		const uint64_t locks_delta = queries.DumpLockCount() - locks_before;
+		if (locks_delta > DumpCount + 2u) {
+			std::fprintf(stderr, "batched occlusion dump_locks=%llu expected<=%u\n",
+			             static_cast<unsigned long long>(locks_delta), DumpCount + 2u);
+			failure = "OcclusionQueries::Dump acquired m_mutex more than once per dump";
+		}
 		if (pub_delta >= 8u) {
 			std::fprintf(stderr, "batched occlusion publish_calls=%llu expected<8\n",
 			             static_cast<unsigned long long>(pub_delta));

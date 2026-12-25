@@ -122,6 +122,9 @@ public:
 	void DeferFlipCompletion(Common::UniqueFunction<void>&& complete);
 #endif
 	[[nodiscard]] bool HasPendingPriorityOperations();
+	[[nodiscard]] uint64_t NextPrioritySequence() const noexcept {
+		return m_priority_enqueued.load(std::memory_order_acquire) + 1u;
+	}
 	[[nodiscard]] uint64_t PriorityNotifies() const noexcept {
 		return m_priority_notifies.load(std::memory_order_relaxed);
 	}
