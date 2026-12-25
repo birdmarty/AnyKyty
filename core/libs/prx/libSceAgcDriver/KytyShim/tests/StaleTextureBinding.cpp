@@ -501,6 +501,45 @@ void CheckRegionQueriesFastPath(GraphicContext& graphics, uint64_t base) {
 	        "region queries fast-path: unmapped bucket retained registered or modified images");
 }
 
+void CheckStartEpochOnlyAdvancesOnRegister(GraphicContext& graphics, uint64_t base) {
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& textures  = renderer.GetTextureCache();
+	auto& executor  = renderer.GetRenderExecutor();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+
+	const auto start0 = textures.StartEpoch();
+	const auto set0   = textures.ImageSetEpoch();
+
+	ShaderModule plain;
+	plain.info.stage = ShaderType::Compute;
+	plain.info.info.images.push_back(SampledImage());
+	const ShaderRecompiler::IR::ResourceSnapshot texture {.images = {LinearTexture(base, 0)}};
+	const ShaderStageRuntime                     stage {&plain, &texture};
+	PreparedBindings                             prepared;
+	executor.PrepareBindings(stage, prepared);
+	const auto start1 = textures.StartEpoch();
+	const auto set1   = textures.ImageSetEpoch();
+	Require(start1 == start0 + 1u && set1 == set0 + 1u && textures.HasImageStartingAt(base),
+	        "start epoch: RegisterImage did not advance StartEpoch");
+
+	RenderExecutorTestAccess::Reset(executor);
+	textures.UnmapMemory(base, CaseBytes);
+	Require(!textures.HasImageStartingAt(base) && textures.ImageSetEpoch() > set1 &&
+	            textures.StartEpoch() == start1,
+	        "start epoch: UnregisterImage unexpectedly advanced StartEpoch");
+
+	PreparedBindings second;
+	executor.PrepareBindings(stage, second);
+	Require(textures.StartEpoch() == start1 + 1u && textures.HasImageStartingAt(base),
+	        "start epoch: second RegisterImage did not advance StartEpoch");
+
+	RenderExecutorTestAccess::Reset(executor);
+	textures.UnmapMemory(base, CaseBytes);
+}
+
 }
 
 extern "C" int RunKytyStaleTextureBindingTest() {
@@ -554,6 +593,11 @@ extern "C" int RunKytyStaleTextureBindingTest() {
 	}
 	try {
 		CheckRegionQueriesFastPath(gpu.graphics, address);
+	} catch (const std::exception& error) {
+		failure += failure.empty() ? error.what() : std::string("; ") + error.what();
+	}
+	try {
+		CheckStartEpochOnlyAdvancesOnRegister(gpu.graphics, address);
 	} catch (const std::exception& error) {
 		failure += failure.empty() ? error.what() : std::string("; ") + error.what();
 	}

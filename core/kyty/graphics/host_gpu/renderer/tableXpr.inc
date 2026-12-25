@@ -332,10 +332,12 @@ struct RenderExecutor::TableXpr {
 	std::array<HeldBuffer, 8192> indices;
 	struct alignas(64) ResolvedBuffer {
 		std::array<uint32_t, 4> words {};
-		uint32_t                dwords = 0, special = 0;
+		uint32_t                dwords = 0;
+		uint16_t                start_gen = 0, map_gen = 0;
 		vk::DeviceAddress       device = 0;
 		uint64_t                address = 0, size = 0, cpu_epoch = 0, registration = 0;
 	};
+	static_assert(sizeof(ResolvedBuffer) == 64);
 	static constexpr uint64_t RingCopyMark = uint64_t {1} << 63u;
 	static constexpr size_t           ResolvedEntries = 65536;
 	std::unique_ptr<ResolvedBuffer[]> resolved = std::make_unique<ResolvedBuffer[]>(ResolvedEntries);
@@ -345,7 +347,7 @@ struct RenderExecutor::TableXpr {
 	};
 	static constexpr size_t           RingCopies = 4096;
 	std::unique_ptr<RingCopy[]>       ring_copies = std::make_unique<RingCopy[]>(RingCopies);
-	uint32_t                          special_generation = 1;
+	uint16_t                          start_generation = 1, map_generation = 1;
 	static constexpr size_t                           NoImageStartEntries = 1024;
 	std::array<std::pair<uint64_t, uint64_t>, NoImageStartEntries> no_image_start {};
 	uint64_t                          resolved_start = UINT64_MAX, resolved_mapping = UINT64_MAX;
@@ -353,8 +355,7 @@ struct RenderExecutor::TableXpr {
 	const TablePair*                                                                gathered = nullptr;
 	struct WrittenRange {
 		std::array<uint32_t, 4> words {};
-		uint32_t                special = 0;
-		bool                    image_checked = false;
+		uint16_t                start_gen = 0, map_gen = 0;
 		uint64_t                address = 0, size = 0;
 	};
 	static constexpr size_t                WrittenEntries = 1024;
@@ -1359,10 +1360,21 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 		known = {address, start_epoch};
 		return false;
 	};
-	if (table.resolved_start != start_epoch || table.resolved_mapping != table.mapping_epoch) {
-		table.resolved_start   = start_epoch;
+	if (table.resolved_start != start_epoch) {
+		table.resolved_start = start_epoch;
+		if (++table.start_generation == 0) {
+			table.start_generation = 1;
+			std::fill_n(table.resolved.get(), TableXpr::ResolvedEntries, TableXpr::ResolvedBuffer {});
+			table.written.fill({});
+		}
+	}
+	if (table.resolved_mapping != table.mapping_epoch) {
 		table.resolved_mapping = table.mapping_epoch;
-		++table.special_generation;
+		if (++table.map_generation == 0) {
+			table.map_generation = 1;
+			std::fill_n(table.resolved.get(), TableXpr::ResolvedEntries, TableXpr::ResolvedBuffer {});
+			table.written.fill({});
+		}
 	}
 	std::array<std::pair<uint64_t, uint64_t>, 4> region_epochs;
 	region_epochs.fill({UINT64_MAX, 0});
@@ -1441,17 +1453,17 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				    words4[2] != 0)
 					*writes = true;
 				auto& proof = table.written[XXH3_64bits(words4.data(), sizeof(words4)) & (TableXpr::WrittenEntries - 1)];
-				if (proof.special != table.special_generation || proof.words != words4) {
+				if (proof.words != words4 || proof.map_gen != table.map_generation) {
 					const auto [clamped_address, clamped_size] = range_of(words4);
-					proof = {.words = words4, .special = table.special_generation, .address = clamped_address, .size = clamped_size};
+					proof = {.words = words4, .start_gen = 0, .map_gen = table.map_generation, .address = clamped_address, .size = clamped_size};
 				}
 				const auto address = proof.address, size = proof.size;
 				vk::DeviceAddress device = null_device;
 				if (size != 0) {
 					if (address % 4 != 0) return Spec::Refuse("blocks: written unaligned"), false;
-					if (formatted && !proof.image_checked) {
+					if (formatted && proof.start_gen != table.start_generation) {
 						if (image_starts(address)) return Spec::Refuse("blocks: written image start"), false;
-						proof.image_checked = true;
+						proof.start_gen = table.start_generation;
 					}
 					const auto [owner, offset] = buffer_cache.ObtainRange(address, size, true, formatted);
 					region_epochs.fill({UINT64_MAX, 0});
@@ -1469,12 +1481,16 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				continue;
 			}
 			auto& held    = *entries[i].second;
-			bool  current = held.words == words4 && (held.special == 0 || held.special == table.special_generation);
+			bool  current = held.words == words4 && (held.map_gen == 0 || held.map_gen == table.map_generation);
 			if (current && (held.registration & TableXpr::RingCopyMark) != 0) {
 				if (Role() == 0 && Spec::Current() == nullptr &&
 				    held.registration == (TableXpr::RingCopyMark | DrawWindow()) &&
 				    cpu_epoch(held.address, held.size) == held.cpu_epoch &&
 				    !buffer_cache.IsRegionGpuModified(held.address, held.size)) {
+					if (formatted && held.size != 0 && held.start_gen != table.start_generation) {
+						if (image_starts(held.address)) return Spec::Refuse("blocks: read image start"), false;
+						held.start_gen = table.start_generation;
+					}
 					LiveCounters::Add(LiveCounters::TableRingShared);
 					LiveCounters::Add(LiveCounters::TableRingSharedBytes, held.size);
 					const auto [word, stride]      = word_of(words4);
@@ -1504,12 +1520,17 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 					if (current) held.cpu_epoch = epoch;
 				}
 			}
+			if (current && formatted && held.size != 0 && held.start_gen != table.start_generation) {
+				if (image_starts(held.address)) return Spec::Refuse("blocks: read image start"), false;
+				held.start_gen = table.start_generation;
+			}
 			if (!current) {
 				LiveCensus::Scope resolve(LiveCensus::DrawPhase, 0x7ab1e, 5);
 				held = {};
 				TableXpr::ResolvedBuffer fresh {.words = words4, .device = null_device};
 				const auto [address, size] = range_of(words4);
-				if (formatted || size < requested_of(words4)) fresh.special = table.special_generation;
+				fresh.map_gen   = size < requested_of(words4) ? table.map_generation : uint16_t {0};
+				fresh.start_gen = (formatted && size != 0) ? table.start_generation : uint16_t {0};
 				if (size != 0) {
 					if (address % 4 != 0 || (formatted && image_starts(address)))
 						return Spec::Refuse(address % 4 != 0 ? "blocks: read unaligned" : "blocks: read image start"), false;
@@ -1548,7 +1569,8 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						if (device != 0 && shared != nullptr && cpu != 0)
 							held = {.words        = words4,
 							        .dwords       = static_cast<uint32_t>(size / 4),
-							        .special      = fresh.special,
+							        .start_gen    = fresh.start_gen,
+							        .map_gen      = fresh.map_gen,
 							        .device       = device,
 							        .address      = address,
 							        .size         = size,

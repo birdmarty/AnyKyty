@@ -220,7 +220,7 @@ public:
 	void                    NoteSettledMetadata(GuestRange range);
 	SettledMetadataTracker  m_settled;
 	[[nodiscard]] uint64_t ResolutionEpoch() const { return m_image_set_epoch; }
-	[[nodiscard]] uint64_t StartEpoch() const { return m_image_set_epoch; }
+	[[nodiscard]] uint64_t StartEpoch() const { return m_image_register_epoch; }
 	[[nodiscard]] uint64_t GcTick() const noexcept { return m_gc_tick; }
 	[[nodiscard]] uint64_t CurrentFrame() const noexcept { return m_gc_tick; }
 	[[nodiscard]] uint64_t SurfaceMetaInsertEpoch() const noexcept {
@@ -866,6 +866,7 @@ private:
 	static constexpr uint64_t SurfaceMetaInsertHistory = 1024;
 	std::array<std::pair<uint64_t, uint64_t>, SurfaceMetaInsertHistory> m_surface_meta_inserts {};
 	uint64_t         m_image_set_epoch        = 0;
+	uint64_t         m_image_register_epoch   = 0;
 	static constexpr uint64_t ImageSetChangeHistory = 1024;
 	std::array<std::pair<uint64_t, uint64_t>, ImageSetChangeHistory> m_image_set_changes {};
 	bool             m_readback_storage_images = false;
