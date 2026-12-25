@@ -52,6 +52,24 @@ struct BufferCacheTestAccess {
 		cache.ReleaseReadback(vaddr, size, page_begin, page_end, 0, false);
 	}
 
+	struct RangeSummary {
+		uint32_t count     = 0;
+		uint64_t min_begin = 0;
+		uint64_t max_end   = 0;
+	};
+
+	static RangeSummary CurrentGpuLineRangeSummary(const BufferCache& cache) {
+		return {cache.m_gpu_line_current_summary.count.load(std::memory_order_acquire),
+		        cache.m_gpu_line_current_summary.min_begin.load(std::memory_order_acquire),
+		        cache.m_gpu_line_current_summary.max_end.load(std::memory_order_acquire)};
+	}
+
+	static RangeSummary EverGpuLineRangeSummary(const BufferCache& cache) {
+		return {cache.m_gpu_line_ever_summary.count.load(std::memory_order_acquire),
+		        cache.m_gpu_line_ever_summary.min_begin.load(std::memory_order_acquire),
+		        cache.m_gpu_line_ever_summary.max_end.load(std::memory_order_acquire)};
+	}
+
 	static void NoteLargeGpuRange(BufferCache& cache, uint64_t vaddr, uint64_t size) {
 		std::lock_guard readback_lock(cache.m_readback_state_mutex);
 		if (cache.m_gpu_modified_ranges.Add(vaddr, size)) {
@@ -596,6 +614,57 @@ const char* CheckSubLineGpuPrecision(BufferCache& buffers, uint64_t block) {
 	return nullptr;
 }
 
+const char* CheckGpuLineRangeSummaryBounds(BufferCache& buffers) {
+	const auto empty = BufferCacheTestAccess::CurrentGpuLineRangeSummary(buffers);
+	if (empty.count != 0u || empty.min_begin != UINT64_MAX || empty.max_end != 0u) {
+		return "initial current GPU line range summary was not empty";
+	}
+	constexpr uint64_t LargeSize = ((uint64_t {1} << 16u) + 1u) * 4096ull;
+	constexpr uint64_t RangeA    = 0x9400000000ull;
+	constexpr uint64_t Gap       = 0x9420000000ull;
+	constexpr uint64_t RangeB    = 0x9440000000ull;
+	constexpr uint64_t Below     = 0x93f0000000ull;
+	constexpr uint64_t Above     = 0x9460000000ull;
+	BufferCacheTestAccess::NoteLargeGpuRange(buffers, RangeA, LargeSize);
+	BufferCacheTestAccess::NoteLargeGpuRange(buffers, RangeB, LargeSize);
+	const auto cur = BufferCacheTestAccess::CurrentGpuLineRangeSummary(buffers);
+	if (cur.count != 2u || cur.min_begin != RangeA || cur.max_end != RangeB + LargeSize) {
+		return "current GPU line range summary did not track active bounds";
+	}
+	const auto ever = BufferCacheTestAccess::EverGpuLineRangeSummary(buffers);
+	if (ever.count < 2u || ever.min_begin > RangeA || ever.max_end < RangeB + LargeSize) {
+		return "ever GPU line range summary did not track active bounds";
+	}
+	if (buffers.NoGpuBytesNow(RangeA, 4u) || buffers.NoGpuBytesNow(RangeB, 4u) ||
+	    !buffers.NoGpuBytesNow(Gap, 4u) || !buffers.NoGpuBytesNow(Below, 4u) ||
+	    !buffers.NoGpuBytesNow(Above, 4u)) {
+		return "NoGpuBytesNow disagreed with active large GPU line ranges";
+	}
+	if (buffers.NeverGpuWritten(RangeA, 4u) || buffers.NeverGpuWritten(RangeB, 4u) ||
+	    !buffers.NeverGpuWritten(Gap, 4u) || !buffers.NeverGpuWritten(Below, 4u) ||
+	    !buffers.NeverGpuWritten(Above, 4u)) {
+		return "NeverGpuWritten disagreed with ever large GPU line ranges";
+	}
+	BufferCacheTestAccess::ClearGpuRangeAndForget(buffers, RangeB, LargeSize);
+	const auto after_b = BufferCacheTestAccess::CurrentGpuLineRangeSummary(buffers);
+	if (after_b.count != 1u || after_b.min_begin != RangeA || after_b.max_end != RangeA + LargeSize) {
+		return "forgetting upper large GPU line range did not shrink summary";
+	}
+	if (!buffers.NoGpuBytesNow(RangeB, 4u) || buffers.NoGpuBytesNow(RangeA, 4u) ||
+	    buffers.NeverGpuWritten(RangeB, 4u)) {
+		return "forgetting upper large GPU line range broke current or ever queries";
+	}
+	BufferCacheTestAccess::ClearGpuRangeAndForget(buffers, RangeA, LargeSize);
+	const auto after_a = BufferCacheTestAccess::CurrentGpuLineRangeSummary(buffers);
+	if (after_a.count != 0u || after_a.min_begin != UINT64_MAX || after_a.max_end != 0u) {
+		return "forgetting last large GPU line range did not reset summary";
+	}
+	if (!buffers.NoGpuBytesNow(RangeA, 4u) || buffers.NeverGpuWritten(RangeA, 4u)) {
+		return "forgetting last large GPU line range broke current or ever queries";
+	}
+	return nullptr;
+}
+
 const char* CheckLargeGpuLineRangeClears(BufferCache& buffers) {
 	constexpr uint64_t LargeBase = 0x4000000000ull;
 	constexpr uint64_t LargeSize = ((uint64_t {1} << 16u) + 1u) * Page;
@@ -982,6 +1051,9 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 	}
 	if (failures == 0) {
 		failures += Report(CheckSubLineGpuPrecision(buffers, BlockAt(address, 2)));
+	}
+	if (failures == 0) {
+		failures += Report(CheckGpuLineRangeSummaryBounds(buffers));
 	}
 	if (failures == 0) {
 		failures += Report(CheckLargeGpuLineRangeClears(buffers));

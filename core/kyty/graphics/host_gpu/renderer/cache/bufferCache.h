@@ -573,6 +573,11 @@ private:
 		std::atomic<uint64_t> begin {0};
 		std::atomic<uint64_t> end {0};
 	};
+	struct GpuLineRangeSummary {
+		std::atomic<uint32_t> count {0};
+		std::atomic<uint64_t> min_begin {UINT64_MAX};
+		std::atomic<uint64_t> max_end {0};
+	};
 	static constexpr size_t                       GpuLineSlots   = size_t {1} << 20u;
 	static constexpr size_t                       GpuLineProbes  = 16;
 	static constexpr size_t                       GpuDwordSlots  = size_t {1} << 16u;
@@ -590,7 +595,12 @@ private:
 	void                                          NoteDeviceAddressWriteTick() noexcept;
 	std::array<GpuLineRange, GpuLineRanges>       m_gpu_line_current_ranges {};
 	std::array<GpuLineRange, GpuLineRanges>       m_gpu_line_ever_ranges {};
+	GpuLineRangeSummary                           m_gpu_line_current_summary {};
+	GpuLineRangeSummary                           m_gpu_line_ever_summary {};
+	std::atomic<uint64_t>                         m_gpu_line_gen {0};
 	std::atomic<bool>                             m_gpu_line_overflow {false};
+	static void RecomputeGpuLineSummaryLocked(const std::array<GpuLineRange, GpuLineRanges>& ranges,
+	                                          GpuLineRangeSummary& summary) noexcept;
 	std::atomic<uint32_t>                         m_indirect_writes_pending {0};
 	static constexpr size_t                       GpuLineMemo = 8;
 	std::array<GpuLineRange, GpuLineMemo>         m_gpu_line_memo {};
