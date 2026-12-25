@@ -3142,10 +3142,17 @@ void GuestGpu::ThreadRun(void* data) {
 						uint32_t poll_us       = ExternalLabelPollUs;
 						const auto now         = std::chrono::steady_clock::now();
 						for (const auto& queue: gpu->m_queues) {
-							if (queue.empty() || queue.front().execution.m_register_read) continue;
-							const auto& probe = queue.front().execution.m_wait_probe;
-							if (probe && probe->result.load(std::memory_order_acquire) ==
-							                 Pm4Execution::WaitResult::Pending) {
+							if (queue.empty()) continue;
+							const auto& ex = queue.front().execution;
+							if (ex.m_register_read || ex.m_packet_wait_sequence != 0 ||
+							    (!ex.m_buffer_stack.empty() && ex.m_buffer_stack.back().indirect &&
+							     ex.m_buffer_stack.back().fetch_sequence != 0)) {
+								continue;
+							}
+							const auto& probe = ex.m_wait_probe;
+							if (probe && (probe->execution_sequence != 0 ||
+							              probe->result.load(std::memory_order_acquire) ==
+							                  Pm4Execution::WaitResult::Pending)) {
 								continue;
 							}
 							poll_external = true;
@@ -3167,8 +3174,36 @@ void GuestGpu::ThreadRun(void* data) {
 						}
 					}
 					gpu->m_label_waiter.store(false, std::memory_order_release);
+					const uint64_t executed = gpu->m_executed.Load();
 					for (auto& queue: gpu->m_queues) {
-						if (!queue.empty()) {
+						if (queue.empty()) continue;
+						const auto& ex     = queue.front().execution;
+						uint64_t    target = 0;
+						if (ex.m_register_read != nullptr) {
+							target = ex.m_register_read->sequence;
+						} else if (ex.m_packet_wait_sequence != 0) {
+							target = ex.m_packet_wait_sequence;
+						} else if (!ex.m_buffer_stack.empty() && ex.m_buffer_stack.back().indirect &&
+						           ex.m_buffer_stack.back().fetch_sequence != 0) {
+							target = ex.m_buffer_stack.back().fetch_sequence;
+						} else if (ex.m_wait_probe && ex.m_wait_probe->execution_sequence != 0) {
+							target = ex.m_wait_probe->execution_sequence;
+						}
+						if (target != 0 && executed < target) {
+							auto armed = gpu->m_notify_execution.load(std::memory_order_relaxed);
+							while (target < armed &&
+							       !gpu->m_notify_execution.compare_exchange_weak(
+							           armed, target, std::memory_order_release,
+							           std::memory_order_relaxed)) {
+							}
+							std::atomic_thread_fence(std::memory_order_seq_cst);
+							if (gpu->m_executed.Load() >= target) {
+								queue.front().blocked = false;
+							} else {
+								queue.front().blocked = true;
+								gpu->m_exec_wait_skips.fetch_add(1, std::memory_order_relaxed);
+							}
+						} else {
 							queue.front().blocked = false;
 						}
 					}
@@ -3803,7 +3838,9 @@ void CommandProcessor::ResumePm4(Pm4Execution& execution) {
 	Common::FrameProfile::Count(static_cast<Counter>(static_cast<unsigned>(Counter::CpSuspendLt100Us) + bucket));
 }
 
-const uint32_t* CommandProcessor::TryReadCleanPacketBacking(const uint32_t* packet, uint64_t bytes) const {
+const uint32_t* CommandProcessor::ReadCleanPacketBackingOrWait(const uint32_t* packet, uint64_t bytes,
+                                                               uint64_t& wait_sequence) const {
+	wait_sequence = 0;
 	if (m_pipeline == nullptr || packet == nullptr || bytes == 0) {
 		return nullptr;
 	}
@@ -3815,51 +3852,29 @@ const uint32_t* CommandProcessor::TryReadCleanPacketBacking(const uint32_t* pack
 	if (!buffers.MayBeGpuModified(address, bytes) || !buffers.IsRegionGpuModified(address, bytes)) {
 		return nullptr;
 	}
-	if (m_pipeline->OrderedSequence(address, address + bytes) > m_pipeline->m_executed.Load() ||
-	    m_pipeline->m_untracked_guest_write > m_pipeline->m_executed.Load() ||
-	    GetScheduler().HasPendingGuestOperations(address, bytes) ||
-	    m_renderer.GetTextureCache().IsRegionGpuModified(address, bytes)) {
-		return nullptr;
-	}
-	const bool clean = !buffers.IndirectWritesPending() &&
-	                   (buffers.NeverGpuWritten(address, bytes) ||
-	                    (buffers.NoGpuBytesNow(address, bytes) && !buffers.HasGpuDirtyBytes(address, bytes)));
-	if (!clean) {
-		return nullptr;
-	}
-	return static_cast<const uint32_t*>(LibKernel::Memory::FindBackingPointer(address, bytes));
-}
-
-uint64_t CommandProcessor::PacketBackingWaitSequence(const uint32_t* packet, uint64_t bytes) const {
-	if (m_pipeline == nullptr || packet == nullptr || bytes == 0) {
-		return 0;
-	}
-	const auto address = reinterpret_cast<uint64_t>(packet);
-	if (!GuestRange {address, bytes}.Valid()) {
-		return 0;
-	}
-	auto& buffers = m_renderer.GetBufferCache();
-	if (!buffers.MayBeGpuModified(address, bytes) || !buffers.IsRegionGpuModified(address, bytes)) {
-		return 0;
-	}
-	const uint64_t req =
-	    std::max(m_pipeline->OrderedSequence(address, address + bytes), m_pipeline->m_untracked_guest_write);
-	if (req <= m_pipeline->m_executed.Load()) {
-		return 0;
-	}
+	const auto executed = m_pipeline->m_executed.Load();
+	const auto req      = std::max(m_pipeline->OrderedSequence(address, address + bytes),
+	                               m_pipeline->m_untracked_guest_write);
 	if (GetScheduler().HasPendingGuestOperations(address, bytes) ||
 	    m_renderer.GetTextureCache().IsRegionGpuModified(address, bytes) ||
 	    buffers.IndirectWritesPending()) {
-		return 0;
+		return nullptr;
 	}
 	const bool clean = buffers.NeverGpuWritten(address, bytes) ||
 	                   (buffers.NoGpuBytesNow(address, bytes) && !buffers.HasGpuDirtyBytes(address, bytes));
-	if (!clean || LibKernel::Memory::FindBackingPointer(address, bytes) == nullptr) {
-		return 0;
+	if (!clean) {
+		return nullptr;
 	}
-	return req;
+	const auto* backing = static_cast<const uint32_t*>(LibKernel::Memory::FindBackingPointer(address, bytes));
+	if (backing == nullptr) {
+		return nullptr;
+	}
+	if (req > executed) {
+		wait_sequence = req;
+		return nullptr;
+	}
+	return backing;
 }
-
 void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	const bool debug_dump = graphics_debug_dump_enabled();
 	const auto note_progress = [&] {
@@ -3894,14 +3909,13 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		const auto* const packet        = cursor.commands.data() + cursor.offset_dw;
 		const auto        total_dw      = static_cast<uint32_t>(cursor.commands.size());
 		const auto        remaining_dw  = total_dw - cursor.offset_dw;
-		const auto* const header_backing = TryReadCleanPacketBacking(packet, sizeof(uint32_t));
-		if (header_backing == nullptr) {
-			if (const auto wait_seq = PacketBackingWaitSequence(packet, sizeof(uint32_t)); wait_seq != 0) {
-				execution.m_packet_wait_sequence = wait_seq;
-				m_pipeline->NotifyAfterExecution(wait_seq);
-				SuspendPm4();
-				return;
-			}
+		uint64_t wait_seq = 0;
+		const auto* const header_backing = ReadCleanPacketBackingOrWait(packet, sizeof(uint32_t), wait_seq);
+		if (wait_seq != 0) {
+			execution.m_packet_wait_sequence = wait_seq;
+			m_pipeline->NotifyAfterExecution(wait_seq);
+			SuspendPm4();
+			return;
 		}
 		const auto        packet_header  = header_backing != nullptr ? *header_backing : packet[0];
 		const auto        opcode        = (packet_header >> 8u) & 0xffu;
@@ -3942,14 +3956,13 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			if (raw_packet_dw < 2) {
 				uconfig_needs_guest = true;
 			} else {
-				const auto* const payload0_backing = TryReadCleanPacketBacking(packet + 1, sizeof(uint32_t));
-				if (payload0_backing == nullptr) {
-					if (const auto wait_seq = PacketBackingWaitSequence(packet + 1, sizeof(uint32_t)); wait_seq != 0) {
-						execution.m_packet_wait_sequence = wait_seq;
-						m_pipeline->NotifyAfterExecution(wait_seq);
-						SuspendPm4();
-						return;
-					}
+				const auto* const payload0_backing =
+				    ReadCleanPacketBackingOrWait(packet + 1, sizeof(uint32_t), wait_seq);
+				if (wait_seq != 0) {
+					execution.m_packet_wait_sequence = wait_seq;
+					m_pipeline->NotifyAfterExecution(wait_seq);
+					SuspendPm4();
+					return;
 				}
 				const uint32_t payload0 = payload0_backing != nullptr ? *payload0_backing : packet[1];
 				if (payload0 == Pm4::SQ_THREAD_TRACE_USERDATA_2 &&
@@ -3957,14 +3970,13 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 					if (raw_packet_dw < 3) {
 						uconfig_needs_guest = true;
 					} else {
-						const auto* const payload1_backing = TryReadCleanPacketBacking(packet + 2, sizeof(uint32_t));
-						if (payload1_backing == nullptr) {
-							if (const auto wait_seq = PacketBackingWaitSequence(packet + 2, sizeof(uint32_t)); wait_seq != 0) {
-								execution.m_packet_wait_sequence = wait_seq;
-								m_pipeline->NotifyAfterExecution(wait_seq);
-								SuspendPm4();
-								return;
-							}
+						const auto* const payload1_backing =
+						    ReadCleanPacketBackingOrWait(packet + 2, sizeof(uint32_t), wait_seq);
+						if (wait_seq != 0) {
+							execution.m_packet_wait_sequence = wait_seq;
+							m_pipeline->NotifyAfterExecution(wait_seq);
+							SuspendPm4();
+							return;
 						}
 						const uint32_t payload1 = payload1_backing != nullptr ? *payload1_backing : packet[2];
 						const uint32_t tag = payload1 & 0xff000000u;
@@ -3989,15 +4001,13 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		const bool crosses_page  = ((pkt_addr ^ (pkt_addr + pkt_bytes - 1u)) & ~(TRACKER_PAGE_SIZE - 1u)) != 0;
 		const auto* const packet_backing =
 		    (!needs_guest_ptr && (header_backing != nullptr || crosses_page))
-		        ? TryReadCleanPacketBacking(packet, pkt_bytes)
+		        ? ReadCleanPacketBackingOrWait(packet, pkt_bytes, wait_seq)
 		        : nullptr;
-		if (!needs_guest_ptr && packet_backing == nullptr && (header_backing != nullptr || crosses_page)) {
-			if (const auto wait_seq = PacketBackingWaitSequence(packet, pkt_bytes); wait_seq != 0) {
-				execution.m_packet_wait_sequence = wait_seq;
-				m_pipeline->NotifyAfterExecution(wait_seq);
-				SuspendPm4();
-				return;
-			}
+		if (wait_seq != 0) {
+			execution.m_packet_wait_sequence = wait_seq;
+			m_pipeline->NotifyAfterExecution(wait_seq);
+			SuspendPm4();
+			return;
 		}
 		const auto* const read_packet = packet_backing != nullptr ? packet_backing : packet;
 

@@ -280,6 +280,7 @@ private:
 	std::unique_ptr<std::array<uint32_t, size_t {1} << PendingWriteFilterBits>> m_pending_filter;
 	size_t                        m_pending_first        = 0;
 	size_t                        m_pending_count        = 0;
+	std::atomic_uint64_t          m_exec_wait_skips      = 0;
 	uint32_t                      m_pending_wide_count   = 0;
 	size_t                        m_pending_compact_size = PendingWriteCompactMin;
 	uint64_t                      m_pending_scan_count   = 0;
@@ -328,6 +329,7 @@ private:
 	friend class CommandProcessor;
 	friend class ReadbackExecutorGate;
 	friend struct GuestGpuPendingWriteTestAccess;
+	friend struct GuestGpuExecWaitTestAccess;
 };
 
 class ReadbackExecutorGate final {
