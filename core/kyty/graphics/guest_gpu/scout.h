@@ -54,18 +54,37 @@ struct EvalOp {
 	uint8_t                 bounded   = 0;
 };
 
+struct BufferCheck {
+	static constexpr uint8_t RuntimeFormat  = 1u << 0u;
+	static constexpr uint8_t VectorAccess   = 1u << 1u;
+	static constexpr uint8_t Formatted      = 1u << 2u;
+	static constexpr uint8_t ZeroStrideOob  = 1u << 3u;
+	static constexpr uint8_t Scalar         = 1u << 4u;
+	static constexpr uint8_t ScalarEmpty    = 1u << 5u;
+	static constexpr uint8_t AllowAnyStride = 1u << 6u;
+	uint32_t packed_stride      = 0;
+	uint32_t descriptor_format  = 0;
+	uint32_t descriptor_swizzle = 0;
+	uint8_t  flags              = 0;
+};
+
+[[nodiscard]] bool MatchesBufferCheck(const BufferCheck& check, const std::array<uint32_t, 4>& words4) noexcept;
+
+enum class EvaluateResult : uint8_t { Failed, Made, VSharpMismatch };
+
 struct View {
 	std::array<uint64_t, 3> key {};
 	uint64_t                version = 0;
 	uint32_t                stages  = 0;
 	struct Stage {
-		std::vector<Run>      runs;
-		std::vector<EvalOp>   eval_ops;
-		std::vector<Segment>  segments;
-		std::vector<uint16_t> level_ends, image_words, buffer_words;
-		std::vector<uint8_t>  image_counts;
-		std::vector<uint32_t> constants;
-		uint32_t              user_words = 0, block_dwords = 0, lod_stats_count = 0, buffers = 0, slot_words = 0;
+		std::vector<Run>         runs;
+		std::vector<EvalOp>      eval_ops;
+		std::vector<Segment>     segments;
+		std::vector<BufferCheck> buffer_checks;
+		std::vector<uint16_t>    level_ends, image_words, buffer_words;
+		std::vector<uint8_t>     image_counts;
+		std::vector<uint32_t>    constants;
+		uint32_t                 user_words = 0, block_dwords = 0, lod_stats_count = 0, buffers = 0, slot_words = 0;
 	};
 	std::array<Stage, 2> stage;
 	uint64_t             retired = 0;
@@ -103,8 +122,9 @@ static_assert(sizeof(Ticket) <= 4096);
 }
 [[nodiscard]] bool WrittenSince(const Ticket& ticket, bool& write_back);
 
-[[nodiscard]] bool EvaluateAhead(const std::array<uint64_t, 3>& key, uint64_t key_hash, std::span<const uint32_t> gs_user,
-                                 std::span<const uint32_t> ps_user, Ticket& ticket);
+[[nodiscard]] EvaluateResult EvaluateAhead(const std::array<uint64_t, 3>& key, uint64_t key_hash,
+                                           std::span<const uint32_t> gs_user, std::span<const uint32_t> ps_user,
+                                           Ticket& ticket);
 
 }
 

@@ -861,6 +861,7 @@ void GuestGpu::ResolveThread() {
 		}
 		PipelineCache::RetireAheadGuestWrites(m_executed.Load());
 		uint32_t table_hint = 0;
+		auto     scout_result = Scout::EvaluateResult::Failed;
 		if (operation->kind == GpuOperationKind::DrawIndex ||
 		    operation->kind == GpuOperationKind::DrawAuto ||
 		    operation->kind == GpuOperationKind::DrawIndirect) {
@@ -878,11 +879,12 @@ void GuestGpu::ResolveThread() {
 				}
 				const std::array<uint64_t, 3> key {vs.es_regs.data_addr, ps.ps_regs.data_addr, static_cast<uint32_t>(start)};
 				auto& ticket = m_table_tickets[m_table_ticket_next & (TableTicketRing - 1)];
-				if (Scout::EvaluateAhead(
-				        key, XXH3_64bits(key.data(), sizeof(key)),
-				        {vs.gs_user_sgpr.value, std::min<uint32_t>(vs.gs_regs.rsrc2.user_sgpr, HW::UserSgprInfo::SGPRS_MAX)},
-				        {ps.ps_user_sgpr.value, std::min<uint32_t>(ps.ps_regs.rsrc2.user_sgpr, HW::UserSgprInfo::SGPRS_MAX)},
-				        ticket)) {
+				scout_result = Scout::EvaluateAhead(
+				    key, XXH3_64bits(key.data(), sizeof(key)),
+				    {vs.gs_user_sgpr.value, std::min<uint32_t>(vs.gs_regs.rsrc2.user_sgpr, HW::UserSgprInfo::SGPRS_MAX)},
+				    {ps.ps_user_sgpr.value, std::min<uint32_t>(ps.ps_regs.rsrc2.user_sgpr, HW::UserSgprInfo::SGPRS_MAX)},
+				    ticket);
+				if (scout_result == Scout::EvaluateResult::Made) {
 					operation->table_ticket = &ticket;
 					m_table_ticket_next++;
 				}
@@ -891,10 +893,11 @@ void GuestGpu::ResolveThread() {
 		const bool resolve_dispatch = operation->kind == GpuOperationKind::DispatchDirect ||
 		                              operation->kind == GpuOperationKind::DispatchIndirect;
 		const auto resolve_begin    = Common::SteadyNs();
+		const bool skip_ahead       = table_hint == 1u && scout_result != Scout::EvaluateResult::VSharpMismatch;
 		if ((operation->kind == GpuOperationKind::DrawIndex ||
 		     operation->kind == GpuOperationKind::DrawAuto ||
 		     operation->kind == GpuOperationKind::DrawIndirect) &&
-		    table_hint == 1u) {
+		    skip_ahead) {
 			operation->ahead_note = RenderExecutor::AheadNote::TableSkip;
 		} else if (operation->kind == GpuOperationKind::DrawIndex ||
 		           operation->kind == GpuOperationKind::DrawAuto) {

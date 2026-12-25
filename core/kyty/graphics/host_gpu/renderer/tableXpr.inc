@@ -2289,6 +2289,38 @@ static void TableScoutPublish(Pair& pair) {
 		stage.block_dwords    = static_cast<uint32_t>(plan.BlockDwords());
 		stage.lod_stats_count = static_cast<uint32_t>(program.bindings.mip_stats_count);
 		stage.buffers         = static_cast<uint32_t>(plan.buffers.size());
+		stage.buffer_checks.clear();
+		if (!plan.buffers.empty()) {
+			if (pair.tables[st] == nullptr || pair.plans[st] == nullptr ||
+			    pair.tables[st]->specialization.buffers.size() < plan.buffers.size() ||
+			    program.info.buffers.size() < plan.buffers.size())
+				return;
+			const auto& resources = program.info.buffers;
+			const auto& specified = pair.tables[st]->specialization.buffers;
+			const auto& vec_acc   = pair.plans[st]->buffer_vector_access;
+			stage.buffer_checks.reserve(plan.buffers.size());
+			for (size_t i = 0; i < plan.buffers.size(); ++i) {
+				const auto&        res = resources[i];
+				const auto&        sp  = specified[i];
+				Scout::BufferCheck check;
+				check.packed_stride      = sp.packed_stride;
+				check.descriptor_format  = static_cast<uint32_t>(sp.descriptor_format);
+				check.descriptor_swizzle = sp.descriptor_swizzle;
+				if (i < 32 && ((plan.runtime_formats >> i) & 1u) != 0 &&
+				    sp.descriptor_format == Prospero::BufferFormat::kInvalid)
+					check.flags |= Scout::BufferCheck::RuntimeFormat;
+				if (i < vec_acc.size() && vec_acc[i] != 0u) check.flags |= Scout::BufferCheck::VectorAccess;
+				if (res.formatted) check.flags |= Scout::BufferCheck::Formatted;
+				if (sp.zero_stride_oob) check.flags |= Scout::BufferCheck::ZeroStrideOob;
+				if (res.scalar) check.flags |= Scout::BufferCheck::Scalar;
+				if (sp.scalar_empty) check.flags |= Scout::BufferCheck::ScalarEmpty;
+				if ((sp.packed_stride & (1u << 14u)) == 0u &&
+				    res.indirect_root == ShaderRecompiler::IR::BufferResource::NoIndirectBuffer &&
+				    res.indirect_resources.empty())
+					check.flags |= Scout::BufferCheck::AllowAnyStride;
+				stage.buffer_checks.push_back(check);
+			}
+		}
 	}
 	view->version = pair.scout_version = Scout::NextVersion();
 	Scout::Publish(view.release(), TableScoutHash(pair));
