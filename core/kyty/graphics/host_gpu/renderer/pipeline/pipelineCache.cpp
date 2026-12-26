@@ -4875,7 +4875,6 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 		runtime.note_around_loads = true;
 		ShaderRecompiler::IR::SrtDeferredLoadsOfThread().clear();
 		ShaderRecompiler::IR::SrtAroundLoadsOfThread().clear();
-		ShaderRecompiler::IR::SrtAroundPagesOfThread().clear();
 #endif
 		const bool materialized = generic
 		    ? ShaderRecompiler::IR::MaterializeGenericGraphics(*active_plan, runtime, resources,
@@ -4891,7 +4890,6 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 			ahead.reads.NoteDeferredLoads(ShaderRecompiler::IR::SrtDeferredLoadsOfThread());
 		}
 		ahead.reads.NoteAroundLoads(ShaderRecompiler::IR::SrtAroundLoadsOfThread());
-		ahead.reads.NoteAroundPages(ShaderRecompiler::IR::SrtAroundPagesOfThread());
 #endif
 		NoteAheadWrites(*active_plan, resources);
 		if (generic && generic->info.info.uses_image_heap && !PlaceDeferredHeap(*generic, resources, heap_requests)) {
@@ -6552,7 +6550,8 @@ bool PipelineCache::SpecializeDirectResources(const ShaderRecompiler::IR::Resour
                                               ShaderRecompiler::IR::ResourceSpecialization& specialization,
                                               const ShaderRecompiler::IR::ResourceSpecialization* expected_heap) {
 	const ProgramLockGuard lock(m_program_lock);
-	return ShaderRecompiler::IR::SpecializeDirectResources(plan, snapshot, specialization, expected_heap);
+	(void)expected_heap;
+	return ShaderRecompiler::IR::SpecializeDirectResources(plan, snapshot, specialization);
 }
 
 bool PipelineCache::SpecializeTableResources(const ShaderRecompiler::IR::ResourcePlan& plan, const ShaderParams& params,

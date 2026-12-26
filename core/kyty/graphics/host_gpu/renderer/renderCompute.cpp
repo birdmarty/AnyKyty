@@ -295,6 +295,7 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	const auto& resources = *input.stage.resources;
 	const auto& fill      = resources.uniform_fill;
 	auto&       cache     = command.GetContext().GetTextureCache();
+#if 0
 	if (fill.kind == ShaderRecompiler::IR::UniformFillKind::Copy) {
 		if (fill.words == 0 || fill.words > 4 || fill.resource >= resources.buffers.size() ||
 		    fill.source >= resources.buffers.size() || fill.resource == fill.source) {
@@ -420,6 +421,7 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 		                                      false);
 		return true;
 	}
+#endif
 	if (fill.kind == ShaderRecompiler::IR::UniformFillKind::Replicate) {
 		if (!(mode == 0x41u && !input.dispatch_thread_dimensions &&
 		      input.threads_num[0] == 64 && input.threads_num[1] == 1 && input.threads_num[2] == 1 &&
@@ -431,6 +433,7 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 		    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[fill.source]);
 		return ConsumeReplicate(destination, source, fill.bounded_elements, fill.pattern_elements, group_x);
 	}
+#if 0
 	if (fill.kind == ShaderRecompiler::IR::UniformFillKind::ColorImage2D) {
 		if (mode != (input.dispatch_thread_dimensions ? 0x61u : 0x41u) ||
 		    input.threads_num[0] == 0 || input.threads_num[1] == 0 ||
@@ -572,6 +575,7 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 		cache.TrackImageDownload(binding.image_id, image);
 		return true;
 	}
+#endif
 	if (fill.kind == ShaderRecompiler::IR::UniformFillKind::Image) {
 		if (mode != 0x41u || input.dispatch_thread_dimensions || fill.value > 255 ||
 		    input.threads_num[2] != 1)
@@ -949,13 +953,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		if (program.info.uses_image_heap) {
 			m_context.GetImageHeap().Rebind(*this);
 		}
-		const ShaderRecompiler::IR::ComputeOverwriteDispatch overwrite_dispatch {
-		    .groups                = {thread_group_x, thread_group_y, thread_group_z},
-		    .threads               = {input_info.threads_num[0], input_info.threads_num[1], input_info.threads_num[2]},
-		    .dispatch_threads      = {input_info.dispatch_threads_num[0], input_info.dispatch_threads_num[1],
-		                              input_info.dispatch_threads_num[2]},
-		    .use_thread_dimensions = use_thread_dimensions};
-		RebindImages(bindings, rt_pass == 0 ? &overwrite_dispatch : nullptr);
+		RebindImages(bindings);
 		BindSharedMemory(m_context, input_info, bindings);
 		const uint64_t invocations_x = use_thread_dimensions ? 0u
 		    : uint64_t {input_info.threads_num[0]} * thread_group_x;
@@ -1653,15 +1651,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		if (program.info.uses_image_heap) {
 			m_context.GetImageHeap().Rebind(*this);
 		}
-		const auto                                           limits = MaxWorkGroups(m_context.GetGraphics());
-		const bool                                           unclamped_cpu =
-		    rt_pass == 0 && cpu_args && args.x <= limits[0] && args.y <= limits[1] && args.z <= limits[2];
-		const ShaderRecompiler::IR::ComputeOverwriteDispatch overwrite_dispatch {
-		    .groups                = {args.x, args.y, args.z},
-		    .threads               = {input_info.threads_num[0], input_info.threads_num[1], input_info.threads_num[2]},
-		    .dispatch_threads      = {},
-		    .use_thread_dimensions = false};
-		RebindImages(bindings, unclamped_cpu ? &overwrite_dispatch : nullptr);
+		RebindImages(bindings);
 		RebindBuffers(bindings);
 		m_context.GetOcclusionQueries().WriteForReaders();
 		const bool counted = PrepareNativeRayTracing(m_context, buffer.Handle(), cs_regs, bindings, rt_pass == 1,

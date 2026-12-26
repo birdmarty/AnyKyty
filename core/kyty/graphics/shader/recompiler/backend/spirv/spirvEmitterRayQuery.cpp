@@ -833,15 +833,12 @@ uint32_t EmitRayQueryInit(ValueEmitContext& ctx, const IR::Inst& inst) {
 		                               : Select(s, u, ctx.Arg(inst, 13), U32(s, RayFlagCullFrontFacing), U32(s, facing));
 		uint32_t       flags   = 0;
 		if ((variant & IR::RayQueryInitAllCandidates) != 0) {
-			flags = U32(s, RayFlagNoOpaque | RayFlagSkipAABBs);
+			flags = U32(s, RayFlagNoOpaque);
 		} else if (always && fixed) {
-			flags = Select(s, u, alpha_off, U32(s, facing | RayFlagOpaque | RayFlagSkipAABBs),
-			               U32(s, facing | opacity | RayFlagSkipAABBs));
+			flags = Select(s, u, alpha_off, U32(s, facing | RayFlagOpaque), U32(s, facing | opacity));
 		} else {
 			const auto lane_facing = always ? culled : Select(s, u, ctx.Arg(inst, 12), culled, U32(s, 0));
-			flags = Or(s, lane_facing,
-			           Select(s, u, alpha_off, U32(s, RayFlagOpaque | RayFlagSkipAABBs),
-			                  U32(s, opacity | RayFlagSkipAABBs)));
+			flags = Or(s, lane_facing, Select(s, u, alpha_off, U32(s, RayFlagOpaque), U32(s, opacity)));
 		}
 		s.builder.AddFunction(spv::OpRayQueryInitializeKHR, lane.query, structure, flags,
 		                      And(s, ray[7], 0xffu), origin, ConstantF32Value(s, 0.0f), direction,

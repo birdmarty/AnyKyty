@@ -378,17 +378,6 @@ private:
 		uint32_t high = 0;
 	};
 
-	struct TripleHash {
-		size_t operator()(const std::array<uint32_t, 3>& key) const noexcept {
-			constexpr uint64_t Multiplier = 0x9E3779B97F4A7C15ull;
-			uint64_t           hash       = 0;
-			for (const auto part: key) {
-				hash = (hash + part) * Multiplier;
-			}
-			return static_cast<size_t>(hash ^ (hash >> 32u));
-		}
-	};
-
 	uint32_t NodeFor(uint32_t variable, uint32_t low, uint32_t high) {
 		if (low == high) return low;
 		const auto [it, inserted] = m_nodes_by_key.try_emplace(
@@ -464,7 +453,7 @@ private:
 			if (found->second == UINT32_MAX) found->second = Unknown(value.GetType());
 			return found->second;
 		}
-		auto&      cached = values.emplace(inst, UINT32_MAX).first->second;
+		const auto cached = values.emplace(inst, UINT32_MAX).first;
 		auto result = UINT32_MAX;
 		const auto arg = [&](uint32_t index) { return Evaluate(inst->Arg(index), current); };
 		switch (inst->GetOpcode()) {
@@ -511,10 +500,10 @@ private:
 				break;
 		}
 		if (result == UINT32_MAX) {
-			if (cached == UINT32_MAX) cached = Unknown(value.GetType());
-			return cached;
+			if (cached->second == UINT32_MAX) cached->second = Unknown(value.GetType());
+			return cached->second;
 		}
-		cached = result;
+		cached->second = result;
 		return result;
 	}
 
@@ -527,9 +516,9 @@ private:
 	bool m_exclude_bound = true;
 	std::vector<Node> m_nodes {{}, {}};
 	std::vector<std::pair<Value, uint32_t>> m_literals;
-	std::array<std::unordered_map<const Inst*, uint32_t>, 3>          m_values;
-	std::unordered_map<std::array<uint32_t, 3>, uint32_t, TripleHash> m_nodes_by_key;
-	std::unordered_map<std::array<uint32_t, 3>, uint32_t, TripleHash> m_choices;
+	std::array<std::map<const Inst*, uint32_t>, 3> m_values;
+	std::map<std::array<uint32_t, 3>, uint32_t> m_nodes_by_key;
+	std::map<std::array<uint32_t, 3>, uint32_t> m_choices;
 	std::map<std::tuple<ValueOpcode, uint64_t, uint32_t, uint32_t>, uint32_t> m_predicates;
 };
 
@@ -4316,12 +4305,6 @@ private:
 		if (inst->GetOpcode() == ValueOpcode::LogicalAnd)
 			return SelectorPredicateFalse(inst->Arg(0), bounds, depth + 1u, guard) ||
 			       SelectorPredicateFalse(inst->Arg(1), bounds, depth + 1u, guard);
-		if (inst->GetOpcode() == ValueOpcode::LogicalOr)
-			return SelectorPredicateFalse(inst->Arg(0), bounds, depth + 1u, guard) &&
-			       SelectorPredicateFalse(inst->Arg(1), bounds, depth + 1u, guard);
-		if (inst->GetOpcode() == ValueOpcode::ConditionRef)
-			return inst->Flags<CFG::BranchCondition>() == CFG::BranchCondition::SccNonZero &&
-			       SelectorPredicateFalse(inst->Arg(0), bounds, depth + 1u, guard);
 		if (inst->GetOpcode() == ValueOpcode::IEqual32) {
 			for (uint32_t arg = 0; arg < 2u; ++arg) {
 				uint32_t target;
@@ -4523,12 +4506,8 @@ private:
 		return UINT32_MAX;
 	}
 
-	bool ImpossibleSelectorEdge(const Block* from, const Block* to) const {
+	bool ImpossibleSwitchEdge(const Block* from, const Block* to) const {
 		const auto& term = from->terminator;
-		if (term.kind == CFG::TerminatorKind::ConditionalBranch) {
-			const auto edge = ConditionalEdge(from, to);
-			return edge && edge->positive && SelectorPredicateFalse(edge->condition, {});
-		}
 		if (term.kind != CFG::TerminatorKind::IndirectBranch || !term.indexed) return false;
 		const auto maximum = SelectorMaximum(from->indirect_target);
 		bool found = false;
@@ -4600,7 +4579,7 @@ private:
 			}
 			choices[index].branch = anchor;
 			for (uint32_t arm = 0; arm < count; ++arm) {
-				if (phi && ImpossibleSelectorEdge(anchor->PhiBlock(arm), anchor->Parent())) {
+				if (phi && ImpossibleSwitchEdge(anchor->PhiBlock(arm), anchor->Parent())) {
 					choices[index].children.push_back(UINT32_MAX);
 					continue;
 				}
@@ -4928,98 +4907,6 @@ private:
 		    std::ranges::any_of(std::next(bound), m_info.buffers.end(), carries))
 			return UINT32_MAX;
 		return bound->source;
-	}
-
-	static std::vector<Value> AddressTerms(Value value) {
-		constexpr auto numbers =
-		    Type::U16 | Type::U32 | Type::U64 | Type::F16 | Type::F32 | Type::F64;
-		std::vector<Value>              terms;
-		std::vector<Value>              pending {value};
-		std::unordered_set<const Inst*> visited;
-		while (!pending.empty()) {
-			const auto term = pending.back().Resolve();
-			pending.pop_back();
-			const auto* inst = term.TryInstruction();
-			if (inst == nullptr || !TypesOverlap(term.GetType(), numbers) ||
-			    !visited.insert(inst).second)
-				continue;
-			terms.push_back(term);
-			for (size_t arg = 0; arg < inst->NumArgs(); ++arg)
-				pending.push_back(inst->Arg(arg));
-		}
-		return terms;
-	}
-
-	bool ShareAddressTerm(Value left, Value right) const {
-		const auto terms = AddressTerms(left);
-		return std::ranges::any_of(AddressTerms(right), [&](Value term) {
-			return std::ranges::any_of(
-			    terms, [&](Value other) { return EquivalentValue(m_program, term, other); });
-		});
-	}
-
-	bool MayOverwrite(const Inst& load) const {
-		const auto* source_ptr = load.Arg(0).ResolveInstruction();
-		if (source_ptr == nullptr) return true;
-		const auto& source = *source_ptr;
-		AffineOffset table;
-		if (!MatchAffineOffset(source.Arg(0), {}, table)) return true;
-		const int64_t begin = m_program.memory_info[load.Flags<MemoryFlags>().index].offset;
-		return std::ranges::any_of(m_program.blocks, [&](const Block* block) {
-			return std::ranges::any_of(*block, [&](const Inst& inst) {
-				const auto op = inst.GetOpcode();
-				if (AddressOpcodeInfoOf(op).access == AddressAccess::Write) {
-					const auto kind = m_program.memory_info[inst.Flags<MemoryFlags>().index].kind;
-					if (kind != ResourceKind::Scratch && kind != ResourceKind::FlatLocal) return true;
-				}
-				const auto access = BufferAccessOf(op);
-				if (access != BufferAccess::Write && access != BufferAccess::Atomic) return false;
-				const auto* handle = inst.Arg(0).ResolveInstruction();
-				if (handle == nullptr) return true;
-				auto        address = handle->Arg(0);
-				const auto* lane    = address.Resolve().TryInstruction();
-				if (lane != nullptr && lane->GetOpcode() == ValueOpcode::ReadFirstLane &&
-				    Implies(inst.Arg(inst.NumArgs() - 1u), lane->Arg(1)))
-					address = ActiveValue(lane->Arg(0), lane->Arg(1));
-				AffineOffset base;
-				if (!MatchAffineOffset(address, {}, base)) return true;
-				if (!EquivalentValue(m_program, base.index, table.index))
-					return ShareAddressTerm(base.index, table.index);
-				const auto& memory = m_program.memory_info[inst.Flags<MemoryFlags>().index];
-				const auto  zero   = [&](uint32_t arg) {
-					return inst.Arg(arg).Resolve() == Value(0u);
-				};
-				const bool same_layout =
-				    EquivalentValue(m_program, handle->Arg(1), source.Arg(1)) &&
-				    EquivalentValue(m_program, handle->Arg(3), source.Arg(3));
-				const int64_t shift = static_cast<int32_t>(base.offset - table.offset);
-				return base.stride != table.stride || !zero(2u) || !zero(3u) ||
-				       (shift + memory.offset < begin + 4 &&
-				        (!zero(1u) || !same_layout || begin < shift + ByteExtent(memory)));
-			});
-		});
-	}
-
-	uint32_t OffsetLoadSource(const Inst& access, const Inst& handle, uint32_t base_reg,
-	                          uint32_t pc) {
-		DescriptorSource descriptor;
-		MakeSource(handle, 4u, false, false, base_reg, descriptor, pc);
-		std::vector<HostLoad> loads;
-		for (uint32_t word = 0; word < 4u; ++word) {
-			if (!ValidateRuntimeValue(m_program, descriptor.dwords[word], RuntimeValueType::Any,
-			                          &loads))
-				return UINT32_MAX;
-		}
-		const auto last  = access.Arg(access.NumArgs() - 1u).Resolve();
-		const auto mask  = last.GetType() == Type::U1 ? last : Value(true);
-		const bool stale = std::ranges::any_of(loads, [&](const HostLoad& host) {
-			return !Implies(mask, host.load->Arg(4)) ||
-			       std::ranges::any_of(
-			           host.lane_masks,
-			           [&](Value lane_mask) { return !Implies(mask, lane_mask); }) ||
-			       MayOverwrite(*host.load);
-		});
-		return stale ? UINT32_MAX : InternSource(descriptor);
 	}
 
 	bool CarriedBufferWrite(const Inst* handle, const MemoryInfo& memory, ValueOpcode op,
@@ -5927,10 +5814,7 @@ private:
 				source = indirect->source;
 			} else if (!GetHandle(inst.Arg(0), ValueOpcode::GetBufferResource, 4, flags.pc,
 			               memory.resource * 4u, handle, source) &&
-			           !CarriedBufferWrite(handle, memory, op, buffer, source) &&
-			           (handle == nullptr || buffer == BufferAccess::Read ||
-			            (source = OffsetLoadSource(inst, *handle, memory.resource * 4u, flags.pc)) ==
-			                UINT32_MAX)) {
+			           !CarriedBufferWrite(handle, memory, op, buffer, source)) {
 				uint32_t   table_source = 0;
 				uint32_t   table_offset = 0;
 				const bool indirect_store =

@@ -305,7 +305,13 @@ Block::iterator Block::PrependNewInst(iterator insertion_point, ValueOpcode opco
                                       std::initializer_list<Value> args, uint64_t flags) {
 	const auto expected = NumArgsOf(opcode);
 	EXIT_IF(expected != std::numeric_limits<size_t>::max() && expected != args.size());
-	return instructions.emplace(insertion_point, opcode, this, args, flags);
+	const auto inst = instructions.emplace(insertion_point, opcode, flags);
+	inst->SetParent(this);
+	size_t index = 0;
+	for (const auto arg: args) {
+		inst->SetArg(index++, arg);
+	}
+	return inst;
 }
 
 void Block::AddBranch(Block* block) {

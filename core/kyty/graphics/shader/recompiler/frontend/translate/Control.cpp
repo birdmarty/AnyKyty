@@ -96,7 +96,7 @@ void Translator::ADD_U32(const Decoder::Instruction& inst, bool vector, bool use
 	}
 	WriteOperand(DestinationOperand(inst), result);
 	if (vector) {
-		WriteVectorMask(inst, inst.dst2, carry);
+		WriteVectorMask(inst.dst2, carry);
 	} else {
 		ir.SetScc(carry);
 	}
@@ -109,7 +109,7 @@ void Translator::SUB_U32(const Decoder::Instruction& inst, bool vector, bool rev
 	const auto borrow = ir.UGreaterThan(rhs, lhs);
 	WriteOperand(DestinationOperand(inst), result);
 	if (vector) {
-		WriteVectorMask(inst, inst.dst2, borrow);
+		WriteVectorMask(inst.dst2, borrow);
 	} else {
 		ir.SetScc(borrow);
 	}
@@ -127,7 +127,7 @@ void Translator::SUBB_U32(const Decoder::Instruction& inst, bool vector, bool re
 	const auto borrow    = ir.LogicalOr(borrow0, borrow1);
 	WriteOperand(DestinationOperand(inst), result);
 	if (vector) {
-		WriteVectorMask(inst, inst.dst2, borrow);
+		WriteVectorMask(inst.dst2, borrow);
 	} else {
 		ir.SetScc(borrow);
 	}
@@ -432,11 +432,10 @@ void Translator::V_MOVRELD_B32(const Decoder::Instruction& inst) {
 			break;
 		}
 	}
-	const auto exec = ir.GetExec();
 	for (uint32_t index = base; index < end; index++) {
 		const auto reg   = static_cast<IR::VectorReg>(index);
 		const auto match = ir.IEqual(m0, IR::U32(IR::Value(index - base)));
-		const auto write = ir.LogicalAnd(exec, match);
+		const auto write = ir.LogicalAnd(ir.GetExec(), match);
 		const auto flags = IR::RelativeVgprWriteFlags(current_pc >> 2u, base, index - base, end - base);
 		ir.SetVectorReg(reg, IR::U32(ir.Emit(IR::ValueOpcode::SelectU32, {write, value, ir.GetVectorReg(reg)}, flags)));
 	}

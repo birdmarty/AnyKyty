@@ -114,7 +114,7 @@ uint32_t GatherMip(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Memory
 	                            LodFixed(ctx.Arg(inst, 3), 8), base);
 	const auto last_view = EmitUMin32(
 	    state, Binary(state, spv::OpISub, TypeU32(state), Extract(ctx.Arg(inst, 4), 16, 4), base_level),
-	    ConstantU32(state, mip_count > 0u ? mip_count - 1u : 0u));
+	    ConstantU32(state, mip_count - 1u));
 	const auto last = Unary(state, spv::OpConvertUToF, TypeF32(state), last_view);
 	auto lod = Binary(state, spv::OpFAdd, TypeF32(state),
 	                  AddressF32(ctx, mem, address, layout.lod),
@@ -347,11 +347,6 @@ uint32_t EmitSubgroupUniformImageQuery(EmitterState& state, uint32_t resource, u
                                        EmitQuery&& emit_query) {
 	if (array_index == 0u) {
 		return emit_query(LoadUniformImageDescriptor(state, resource, mip, 0u));
-	}
-	const auto& resource_info = state.program.info.images.at(resource);
-	const auto  kind          = *IR::DescriptorBindingForImage(resource_info);
-	if (IsUniformDirectHeapImage(state, resource, kind)) {
-		return emit_query(LoadUniformImageDescriptor(state, resource, mip, array_index));
 	}
 	const auto stage_bit  = 1u << static_cast<uint32_t>(state.program.stage);
 	const bool has_ballot = (state.profile.subgroup_stages & stage_bit) != 0 && state.profile.subgroup_ballot;
@@ -761,46 +756,21 @@ uint32_t StoreBankedTexel(ValueEmitContext& ctx, const IR::MemoryInfo& mem, uint
 		                  : mem.data_bits == 16u ? EmitF16BitsToF32(state, raw)
 		                                         : Unary(state, spv::OpBitcast, TypeF32(state), raw);
 	}
-	const auto vec4_type        = integer ? TypeU32Vector(state, 4) : TypeF32Vector(state, 4);
-	const auto swizzle_mask     = ConstantU32(state, 0xfffu << IR::ImageBankSwizzleShift);
-	const auto identity_swizzle = ConstantU32(state, IR::ShaderImageIdentitySwizzle << IR::ImageBankSwizzleShift);
-	const auto is_identity      = Binary(state, spv::OpIEqual, TypeBool(state),
-	                                     Binary(state, spv::OpBitwiseAnd, u32, bank, swizzle_mask),
-	                                     identity_swizzle);
-	return EmitValueIfElse(
-	    state, is_identity, vec4_type,
-	    [&] {
-		    const auto texel = state.builder.AllocateId();
-		    state.builder.AddFunction(spv::OpCompositeConstruct, vec4_type, texel,
-		                              sources[0] != 0u ? sources[0] : zero,
-		                              sources[1] != 0u ? sources[1] : zero,
-		                              sources[2] != 0u ? sources[2] : zero,
-		                              sources[3] != 0u ? sources[3] : zero);
-		    return texel;
-	    },
-	    [&] {
-		    std::array<uint32_t, 4> selectors {};
-		    for (uint32_t source = 0; source < 4u; source++) {
-			    if (sources[source] == 0u) continue;
-			    selectors[source] = state.builder.AllocateId();
-			    state.builder.AddFunction(spv::OpBitFieldUExtract, u32, selectors[source], bank,
-			                              ConstantU32(state, IR::ImageBankSwizzleShift + source * 3u),
-			                              ConstantU32(state, 3u));
-		    }
-		    uint32_t values[4] {zero, zero, zero, zero};
-		    for (uint32_t component = 0; component < 4u; component++) {
-			    for (uint32_t source = 4u; source-- > 0u;) {
-				    if (sources[source] == 0u) continue;
-				    const auto hit = Binary(state, spv::OpIEqual, TypeBool(state), selectors[source],
-				                            ConstantU32(state, 4u + component));
-				    values[component] = Select(state, scalar, hit, sources[source], values[component]);
-			    }
-		    }
-		    const auto texel = state.builder.AllocateId();
-		    state.builder.AddFunction(spv::OpCompositeConstruct, vec4_type, texel, values[0], values[1],
-		                              values[2], values[3]);
-		    return texel;
-	    });
+	uint32_t values[4] {zero, zero, zero, zero};
+	for (uint32_t component = 0; component < 4u; component++) {
+		for (uint32_t source = 4u; source-- > 0u;) {
+			if (sources[source] == 0u) continue;
+			const auto selector = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpBitFieldUExtract, u32, selector, bank,
+			                          ConstantU32(state, IR::ImageBankSwizzleShift + source * 3u), ConstantU32(state, 3u));
+			const auto hit = Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, 4u + component));
+			values[component] = Select(state, scalar, hit, sources[source], values[component]);
+		}
+	}
+	const auto texel = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpCompositeConstruct, integer ? TypeU32Vector(state, 4) : TypeF32Vector(state, 4),
+	                          texel, values[0], values[1], values[2], values[3]);
+	return texel;
 }
 
 uint32_t StoreTexel(ValueEmitContext& ctx, const IR::MemoryInfo& mem, uint32_t data, bool integer) {
@@ -939,7 +909,7 @@ uint32_t ImageHeapEntry(ValueEmitContext& ctx, const IR::Inst& inst, const IR::I
 			ctx.Fail(inst, "has no image heap mapping");
 		}
 		marked = false;
-		return EmitDirectImageHeapEntry(state, image.indirect_mapping_offset);
+		return EmitImageHeapEntry(state, ConstantU32(state, 4u), image.indirect_mapping_offset);
 	}
 	const auto* handle = inst.Arg(0).ResolveInstruction();
 	const auto* source = image.source < state.program.descriptor_sources.size()
@@ -950,17 +920,8 @@ uint32_t ImageHeapEntry(ValueEmitContext& ctx, const IR::Inst& inst, const IR::I
 		ctx.Fail(inst, "has invalid indirect image key provenance");
 	}
 	const auto key = key_override != 0u ? key_override : ctx.Def(handle->Arg(0));
-	if ((!state.program.table_mode && state.flattened_srt_variable == 0) || image.indirect_resources.size() < 2u) {
+	if (state.flattened_srt_variable == 0 || image.indirect_resources.size() < 2u) {
 		ctx.Fail(inst, "has no indirect image runtime mapping");
-	}
-	uint32_t mapping_offset = image.indirect_mapping_offset;
-	if (state.program.table_mode) {
-		const auto& heaps = state.program.table_plan.heap_images;
-		const auto  found = std::ranges::find(heaps, image.indirect_root, &IR::TablePlan::HeapImage::image_index);
-		if (found == heaps.end()) {
-			ctx.Fail(inst, "has no table image heap mapping");
-		}
-		mapping_offset = state.program.table_plan.HeapImageDword(static_cast<size_t>(found - heaps.begin()));
 	}
 	marked = true;
 	const auto heap_key = IsImageTableArraySource(state, image.source)
@@ -970,11 +931,11 @@ uint32_t ImageHeapEntry(ValueEmitContext& ctx, const IR::Inst& inst, const IR::I
 	    ? EmitImageHeapEntry(state,
 	                         Binary(state, spv::OpShiftLeftLogical, TypeU32(state),
 	                                EmitRecordTableIndex(state, key, ctx.Def(handle->Arg(1)),
-	                                                     mapping_offset,
+	                                                     image.indirect_mapping_offset,
 	                                                     image.indirect_search_iterations),
 	                                ConstantU32(state, 2u)),
-	                         mapping_offset - 3u)
-	    : EmitImageHeapEntry(state, heap_key, mapping_offset);
+	                         image.indirect_mapping_offset - 3u)
+	    : EmitImageHeapEntry(state, heap_key, image.indirect_mapping_offset);
 }
 
 template <typename Emit>
@@ -1381,7 +1342,9 @@ void EmitMipStatsRecord(EmitterState& state, uint32_t field, uint32_t lod) {
 	const auto sample         = EmitMipStatsSample(state, field, lod);
 	const auto finest_pointer = MipStatsElement(state, counter);
 	const auto current        = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpLoad, TypeU32(state), current, finest_pointer);
+	state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), current, finest_pointer,
+	                          ConstantU32(state, spv::ScopeDevice),
+	                          ConstantU32(state, spv::MemorySemanticsMaskNone));
 	const auto lower = Binary(state, spv::OpULessThan, TypeBool(state), sample.finest, current);
 	EmitIfCondition(state, lower, [&]() {
 		const auto result = state.builder.AllocateId();

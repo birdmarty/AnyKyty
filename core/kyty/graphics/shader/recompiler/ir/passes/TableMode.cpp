@@ -195,23 +195,10 @@ private:
 				const auto* handle = inst.Arg(0).Resolve().TryInstruction();
 				const auto  offset = inst.Arg(1).Resolve();
 				if (handle == nullptr || handle->GetOpcode() != ValueOpcode::GetBufferResource ||
-				    handle->NumArgs() != 4 || static_cast<int32_t>(memory.offset) < 0 ||
+				    handle->NumArgs() != 4 || static_cast<int32_t>(memory.offset) < 0 || !offset.IsImmediate() ||
 				    offset.GetType() != Type::U32)
 					return std::nullopt;
-				auto    bytes = uint64_t {memory.offset & ~3u};
-				Operand dyn_offset {};
-				if (offset.IsImmediate()) {
-					const auto imm_bytes = bytes + (offset.U32() & ~3u);
-					if (imm_bytes <= INT32_MAX) {
-						bytes = imm_bytes;
-					} else {
-						dyn_offset = Operand {Kind::Immediate, offset.U32()};
-					}
-				} else {
-					const auto evaluated = Eval32(offset);
-					if (!evaluated) return std::nullopt;
-					dyn_offset = *evaluated;
-				}
+				const auto bytes = uint64_t {memory.offset & ~3u} + (offset.U32() & ~3u);
 				if (bytes > INT32_MAX) return std::nullopt;
 				const auto low = Eval32(handle->Arg(0)), high = Eval32(handle->Arg(1)),
 				           records = Eval32(handle->Arg(2));
@@ -220,7 +207,6 @@ private:
 				             .a         = *low,
 				             .b         = *high,
 				             .c         = *records,
-				             .d         = dyn_offset,
 				             .immediate = static_cast<int32_t>(bytes),
 				             .bounded   = true});
 			}
@@ -322,27 +308,14 @@ bool EnterTableMode(Program& program, std::string& reason) {
 			const auto* handle = load->Arg(0).Resolve().TryInstruction();
 			const auto  offset = load->Arg(1).Resolve();
 			if (handle == nullptr || handle->GetOpcode() != ValueOpcode::GetBufferResource || handle->NumArgs() != 4 ||
-			    static_cast<int32_t>(memory.offset) < 0 || offset.GetType() != Type::U32)
+			    static_cast<int32_t>(memory.offset) < 0 || !offset.IsImmediate() || offset.GetType() != Type::U32)
 				return refuse("an SRT slot that is no scalar buffer load");
 			const auto low = TableOperand(handle->Arg(0), slot), high = TableOperand(handle->Arg(1), slot),
 			           records = TableOperand(handle->Arg(2), slot);
-			auto               bytes = uint64_t {memory.offset & ~3u};
-			TablePlan::Operand dyn_offset {};
-			if (offset.IsImmediate()) {
-				const auto imm_bytes = bytes + (offset.U32() & ~3u);
-				if (imm_bytes <= INT32_MAX) {
-					bytes = imm_bytes;
-				} else {
-					dyn_offset = TablePlan::Operand {TablePlan::Operand::Kind::Immediate, offset.U32()};
-				}
-			} else {
-				const auto evaluated = TableOperand(offset, slot);
-				if (!evaluated) return refuse("an SRT slot address table mode cannot evaluate");
-				dyn_offset = *evaluated;
-			}
+			const auto bytes   = uint64_t {memory.offset & ~3u} + (offset.U32() & ~3u);
 			if (!low || !high || !records || bytes > INT32_MAX)
 				return refuse("an SRT slot address table mode cannot evaluate");
-			plan.slots.push_back({*low, *high, dyn_offset, static_cast<int32_t>(bytes), *records, true});
+			plan.slots.push_back({*low, *high, TablePlan::Operand {}, static_cast<int32_t>(bytes), *records, true});
 			continue;
 		}
 		if (load == nullptr || load->GetOpcode() != ValueOpcode::LoadAddressU32 || load->NumArgs() != 4 ||
@@ -381,52 +354,7 @@ bool EnterTableMode(Program& program, std::string& reason) {
 		if (!words_of(buffer.source, 4, plan.buffers.emplace_back()))
 			return refuse("a buffer descriptor table mode cannot evaluate");
 	}
-	for (size_t i = 0; i < program.info.images.size(); ++i) {
-		const auto& image = program.info.images[i];
-		if (image.heap) {
-			if (image.mip_mode != ImageMipMode::None || image.indirect_root == ImageResource::NoIndirectImage ||
-			    image.indirect_search_iterations != 0 || image.table_capacity != 0)
-				return refuse("an indirect image or one of dynamic mip levels");
-			if (image.atomic || image.written || image.resource_class != ImageResourceClass::Sampled)
-				return refuse("an image the shader writes");
-			plan.images.emplace_back();
-			if (image.indirect_root != i) continue;
-			if (image.indirect_resources.size() < 2 || image.source >= program.descriptor_sources.size() ||
-			    !program.descriptor_sources[image.source].indirect_descriptor.has_value())
-				return refuse("an indirect image or one of dynamic mip levels");
-			const auto& indirect = *program.descriptor_sources[image.source].indirect_descriptor;
-			if (indirect.pointer_table.has_value() || !indirect.sources.empty() || !indirect.key_count.IsEmpty() ||
-			    indirect.workgroup_axis != UINT32_MAX || indirect.table_source >= program.descriptor_sources.size())
-				return refuse("an indirect image or one of dynamic mip levels");
-			const auto& table_source = program.descriptor_sources[indirect.table_source];
-			if (table_source.indirect_descriptor.has_value())
-				return refuse("an indirect image or one of dynamic mip levels");
-			if (indirect.table_array) {
-				if (table_source.dword_count != 4u || (indirect.table_offset & 31u) != 0u)
-					return refuse("an indirect image or one of dynamic mip levels");
-			} else if ((indirect.selector && !indirect.table_scalar) ||
-			           (table_source.dword_count != 4u &&
-			            !(indirect.table_scalar && table_source.dword_count == 2u && indirect.table_maximum.has_value()))) {
-				return refuse("an indirect image or one of dynamic mip levels");
-			}
-			TablePlan::HeapImage heap;
-			heap.image_index        = static_cast<uint32_t>(i);
-			heap.table_word_count   = table_source.dword_count;
-			heap.table_offset       = indirect.table_offset;
-			heap.table_immediate    = indirect.table_immediate;
-			heap.table_stride       = indirect.table_stride;
-			heap.table_record_bytes = indirect.table_record_bytes;
-			heap.table_mask         = indirect.table_mask;
-			heap.table_maximum      = indirect.table_maximum.value_or(UINT32_MAX);
-			heap.has_table_maximum  = indirect.table_maximum.has_value();
-			heap.table_scalar       = indirect.table_scalar;
-			heap.table_array        = indirect.table_array;
-			heap.byte_keys          = !indirect.table_array;
-			if (!words_of(indirect.table_source, heap.table_word_count, heap.table_words))
-				return refuse("an image descriptor table mode cannot evaluate");
-			plan.heap_images.push_back(heap);
-			continue;
-		}
+	for (const auto& image: program.info.images) {
 		if (image.mip_mode != ImageMipMode::None || image.indirect_root != ImageResource::NoIndirectImage ||
 		    image.indirect_search_iterations != 0 || image.table_capacity != 0)
 			return refuse("an indirect image or one of dynamic mip levels");
@@ -471,8 +399,6 @@ bool EnterTableMode(Program& program, std::string& reason) {
 			for (uint32_t i = 0; i < descriptor.count; ++i) mark(plan.cpu, descriptor.words[i]);
 	for (const auto& op: plan.eval_ops)
 		for (const auto* operand: {&op.a, &op.b, &op.c, &op.d}) mark(plan.cpu, *operand);
-	for (const auto& heap: plan.heap_images)
-		for (uint32_t w = 0; w < heap.table_word_count; ++w) mark(plan.cpu, heap.table_words[w]);
 	for (auto* block: program.blocks) {
 		for (auto& inst: *block) {
 			if (inst.GetOpcode() != ValueOpcode::ReadConst) continue;

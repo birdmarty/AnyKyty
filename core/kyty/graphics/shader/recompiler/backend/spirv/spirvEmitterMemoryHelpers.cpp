@@ -57,154 +57,22 @@ static uint32_t LoadFlattenedSrt(EmitterState& state, uint32_t index) {
 	return value;
 }
 
-static uint32_t LoadImageHeapWord(EmitterState& state, uint32_t index) {
-	if (state.program.table_mode) {
-		const auto address = Binary(state, spv::OpIAdd, TypeU64(state), state.table_block,
-		                            ConstantU64(state, uint64_t {index} * 4u));
-		const auto pointer = Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), address);
-		const auto value   = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer, spv::MemoryAccessAlignedMask, 4u);
-		return value;
-	}
-	return LoadFlattenedSrt(state, ConstantU32(state, index));
-}
-
-static EmitterState::ImageHeapHeader LoadImageHeapHeader(EmitterState& state, uint32_t mapping_offset) {
-	if (const auto found = state.image_heap_headers.find(mapping_offset);
-	    found != state.image_heap_headers.end()) {
-		return found->second;
-	}
-	const auto slot_count = LoadImageHeapWord(state, mapping_offset);
-	const auto slots_lo   = LoadImageHeapWord(state, mapping_offset + 1u);
-	const auto slots_hi   = LoadImageHeapWord(state, mapping_offset + 2u);
-	return {.slot_count = slot_count, .base_ptr = PackU64(state, slots_lo, slots_hi)};
-}
-
-static uint32_t LoadImageHeapSlotAt(EmitterState& state, const EmitterState::ImageHeapHeader& header,
-                                    uint32_t slot_index) {
-	const auto index  = EmitUMin32(state, slot_index, header.slot_count);
+uint32_t EmitImageHeapEntry(EmitterState& state, uint32_t key, uint32_t mapping_offset) {
+	const auto Mapping = [&](uint32_t word) {
+		return LoadFlattenedSrt(state, ConstantU32(state, mapping_offset + word));
+	};
+	const auto index = EmitUMin32(state, Binary(state, spv::OpShiftRightLogical, TypeU32(state), key,
+	                                            ConstantU32(state, 2u)),
+	                              Mapping(0u));
 	const auto offset = Unary(state, spv::OpUConvert, TypeU64(state),
 	                          Binary(state, spv::OpShiftLeftLogical, TypeU32(state), index,
 	                                 ConstantU32(state, 2u)));
 	const auto pointer = Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state),
-	                           Binary(state, spv::OpIAdd, TypeU64(state), header.base_ptr, offset));
+	                           Binary(state, spv::OpIAdd, TypeU64(state),
+	                                  PackU64(state, Mapping(1u), Mapping(2u)), offset));
 	const auto entry = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpLoad, TypeU32(state), entry, pointer,
 	                          spv::MemoryAccessAlignedMask, 4u);
-	return entry;
-}
-
-static void PreloadImageHeapResource(EmitterState& state, uint32_t resource) {
-	if (resource >= state.program.info.images.size()) return;
-	const auto& image = state.program.info.images[resource];
-	if (!image.heap || image.indirect_root != resource || image.indirect_resources.size() < 2u ||
-	    image.table_capacity != 0u) {
-		return;
-	}
-	const bool direct       = IsDirectHeapImage(state, image);
-	const bool record_table = !direct && IsRecordTableSource(state, image.source);
-	if (record_table && image.indirect_mapping_offset < 3u) return;
-	uint32_t mapping_offset =
-	    record_table ? image.indirect_mapping_offset - 3u : image.indirect_mapping_offset;
-	if (state.program.table_mode) {
-		const auto& heaps = state.program.table_plan.heap_images;
-		const auto  found = std::ranges::find(heaps, resource, &IR::TablePlan::HeapImage::image_index);
-		if (found == heaps.end()) return;
-		mapping_offset = state.program.table_plan.HeapImageDword(static_cast<size_t>(found - heaps.begin()));
-	}
-	auto [it, inserted] = state.image_heap_headers.try_emplace(mapping_offset);
-	if (inserted) {
-		const auto slot_count = LoadImageHeapWord(state, mapping_offset);
-		const auto slots_lo   = LoadImageHeapWord(state, mapping_offset + 1u);
-		const auto slots_hi   = LoadImageHeapWord(state, mapping_offset + 2u);
-		it->second = {.slot_count = slot_count, .base_ptr = PackU64(state, slots_lo, slots_hi)};
-	}
-	if (direct && !state.direct_image_heap_entries.contains(mapping_offset)) {
-		const auto entry = LoadImageHeapSlotAt(state, it->second, ConstantU32(state, 1u));
-		state.direct_image_heap_entries.emplace(mapping_offset, entry);
-	}
-}
-
-void ClearImageHeapBindings(EmitterState& state) {
-	state.image_heap_headers.clear();
-	state.direct_image_heap_entries.clear();
-	state.block_image_heap_entries.clear();
-	state.label_image_heap_entries.clear();
-	state.block_spine_label      = 0;
-	state.image_heap_entry_label = 0;
-}
-
-void EmitImageHeapBindings(EmitterState& state, std::span<const IR::Block* const> blocks) {
-	ClearImageHeapBindings(state);
-	if (state.program.table_mode ? state.table_block == 0u : state.flattened_srt_variable == 0u) return;
-	for (const auto* block: blocks) {
-		for (const auto& inst: *block) {
-			if (IR::ImageOpcodeInfoOf(inst.GetOpcode()).access == IR::ImageAccess::None) continue;
-			const auto& mem = state.program.memory_info.at(inst.Flags<IR::MemoryFlags>().index);
-			PreloadImageHeapResource(state, mem.resource);
-			if (mem.resource < state.program.info.images.size()) {
-				const auto paired = state.program.info.images[mem.resource].paired_view;
-				if (paired != IR::ImageResource::NoIndirectImage) {
-					PreloadImageHeapResource(state, paired);
-				}
-			}
-		}
-	}
-}
-
-uint32_t EmitDirectImageHeapEntry(EmitterState& state, uint32_t mapping_offset) {
-	if (const auto found = state.direct_image_heap_entries.find(mapping_offset);
-	    found != state.direct_image_heap_entries.end()) {
-		return found->second;
-	}
-	if (state.current_label != state.image_heap_entry_label) {
-		state.label_image_heap_entries.clear();
-		state.image_heap_entry_label = state.current_label;
-	}
-	for (const auto& cached: state.block_image_heap_entries) {
-		if (cached.direct && cached.mapping_offset == mapping_offset) return cached.entry;
-	}
-	for (const auto& cached: state.label_image_heap_entries) {
-		if (cached.direct && cached.mapping_offset == mapping_offset) return cached.entry;
-	}
-	const auto header = LoadImageHeapHeader(state, mapping_offset);
-	const auto entry  = LoadImageHeapSlotAt(state, header, ConstantU32(state, 1u));
-	const EmitterState::CachedImageHeapEntry record {
-	    .key = 0u, .mapping_offset = mapping_offset, .entry = entry, .direct = true};
-	if (state.block_spine_label != 0u && state.current_label == state.block_spine_label) {
-		state.block_image_heap_entries.push_back(record);
-	} else {
-		state.label_image_heap_entries.push_back(record);
-	}
-	return entry;
-}
-
-uint32_t EmitImageHeapEntry(EmitterState& state, uint32_t key, uint32_t mapping_offset) {
-	if (state.current_label != state.image_heap_entry_label) {
-		state.label_image_heap_entries.clear();
-		state.image_heap_entry_label = state.current_label;
-	}
-	for (const auto& cached: state.block_image_heap_entries) {
-		if (!cached.direct && cached.key == key && cached.mapping_offset == mapping_offset) {
-			return cached.entry;
-		}
-	}
-	for (const auto& cached: state.label_image_heap_entries) {
-		if (!cached.direct && cached.key == key && cached.mapping_offset == mapping_offset) {
-			return cached.entry;
-		}
-	}
-	const auto header = LoadImageHeapHeader(state, mapping_offset);
-	const auto slot   = Binary(state, spv::OpShiftRightLogical, TypeU32(state), key,
-	                           ConstantU32(state, 2u));
-	const auto entry  = LoadImageHeapSlotAt(state, header, slot);
-	const EmitterState::CachedImageHeapEntry record {
-	    .key = key, .mapping_offset = mapping_offset, .entry = entry, .direct = false};
-	if (state.block_spine_label != 0u && state.current_label == state.block_spine_label) {
-		state.block_image_heap_entries.push_back(record);
-	} else {
-		state.label_image_heap_entries.push_back(record);
-	}
 	return entry;
 }
 
@@ -463,34 +331,15 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 			ExitDescriptorBindingFailure(state, IR::DescriptorBindingKind::Buffers, mem.resource,
 			                             "table mode buffer is missing");
 		}
-		const uint32_t slot = &buffer == &state.storage_buffers[0] ? 0u
-		                      : &buffer == &state.storage_buffers[1] ? 1u
-		                      : &buffer == &state.storage_buffers[3] ? 3u : 2u;
-		const uint32_t bits = slot == 0u ? 8u : slot == 1u ? 16u : slot == 3u ? 64u : 32u;
-		const auto&    info = state.program.info.buffers.at(mem.resource);
-		const bool     read_only_safe = slot < 3u && state.table_block != 0u && !info.written && !info.atomic;
+		const uint32_t bits = &buffer == &state.storage_buffers[0] ? 8u
+		                      : &buffer == &state.storage_buffers[1] ? 16u
+		                      : &buffer == &state.storage_buffers[3] ? 64u : 32u;
 		MemoryResourceAccess access {
 		    .kind = mem.kind,
 		    .memory_access = mem.coherent ? spv::MemoryAccessVolatileMask : spv::MemoryAccessMaskNone,
-		    .physical = true,
-		    .speculative_read = read_only_safe};
-		auto& cached_pointer = state.table_pointers[mem.resource][slot];
-		if (cached_pointer == 0u) {
-			cached_pointer = state.builder.InFunctionPrologue([&] {
-				uint32_t base = state.table_bases[mem.resource];
-				if (read_only_safe) {
-					auto& safe_base = state.table_safe_bases[mem.resource];
-					if (safe_base == 0u) {
-						const auto has_dword = Binary(state, spv::OpINotEqual, TypeBool(state),
-						                              state.table_lengths[mem.resource], ConstantU32(state, 0));
-						safe_base = Select(state, TypeU64(state), has_dword, base, state.table_block);
-					}
-					base = safe_base;
-				}
-				return Unary(state, spv::OpConvertUToPtr, TypePhysicalStorageBufferPointer(state, bits), base);
-			});
-		}
-		access.object_pointer = cached_pointer;
+		    .physical = true};
+		access.object_pointer = Unary(state, spv::OpConvertUToPtr, TypePhysicalStorageBufferPointer(state, bits),
+		                              state.table_bases[mem.resource]);
 		access.element_bits   = bits;
 		const auto dwords = state.table_lengths[mem.resource];
 		access.length     = bits == 32u ? dwords
@@ -508,16 +357,14 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 	if (buffer.pointer_type == 0) {
 		buffer.pointer_type = TypePointer(state, spv::StorageClassStorageBuffer, buffer.type);
 	}
-	const bool  non_uniform  = array_index != 0u;
-	const auto& info         = state.program.info.buffers.at(mem.resource);
-	const auto  static_index = info.descriptor_index;
+	const bool non_uniform = array_index != 0u;
+	const auto static_index = state.program.info.buffers.at(mem.resource).descriptor_index;
 	if (!non_uniform) array_index = ConstantU32(state, static_index);
 	MemoryResourceAccess access {.kind             = mem.kind,
 	                             .descriptor_index = array_index,
 	                             .non_uniform      = non_uniform,
 	                             .memory_access    = mem.coherent ? spv::MemoryAccessVolatileMask
-	                                                              : spv::MemoryAccessMaskNone,
-	                             .speculative_read = !info.written && !info.atomic};
+	                                                              : spv::MemoryAccessMaskNone};
 	access.object_pointer = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAccessChain, buffer.pointer_type, access.object_pointer,
 	                          buffer.variable, array_index);
@@ -926,8 +773,7 @@ uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32
 	if (opcode == spv::OpAtomicCompareExchange) {
 		auto desired    = ctx.Arg(inst, inst.NumArgs() - 3);
 		auto comparator = ctx.Arg(inst, inst.NumArgs() - 2);
-		if (inst.GetOpcode() == IR::ValueOpcode::SharedAtomicCmpSwap32 ||
-		    inst.GetOpcode() == IR::ValueOpcode::SharedAtomicCmpSwap64) {
+		if (inst.GetOpcode() == IR::ValueOpcode::SharedAtomicCmpSwap32) {
 			std::swap(desired, comparator);
 		}
 		const auto unequal_semantics =
@@ -936,7 +782,7 @@ uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32
 		              spv::MemorySemanticsAcquireMask
 		        : ((semantics & spv::MemorySemanticsReleaseMask) != 0 ? spv::MemorySemanticsMaskNone
 		                                                              : semantics);
-		ctx.state.builder.AddFunction(spv::OpAtomicCompareExchange, type, old, pointer,
+		ctx.state.builder.AddFunction(spv::OpAtomicCompareExchange, TypeU32(ctx.state), old, pointer,
 		                              ConstantU32(ctx.state, scope), ConstantU32(ctx.state, semantics),
 		                              ConstantU32(ctx.state, unequal_semantics), desired, comparator);
 	} else {
@@ -1128,8 +974,6 @@ void EmitTableMode(EmitterState& state) {
 		if (plan.gpu[slot] != 0) state.table_slot_values[slot] = load(static_cast<uint32_t>(slot));
 	}
 	state.table_bases.assign(plan.buffers.size(), 0);
-	state.table_safe_bases.assign(plan.buffers.size(), 0);
-	state.table_pointers.assign(plan.buffers.size(), {});
 	state.table_lengths.assign(plan.buffers.size(), 0);
 	state.table_strides.assign(plan.buffers.size(), 0);
 	state.table_buffer_words.assign(plan.buffers.size(), 0);
@@ -1146,7 +990,6 @@ void EmitTableMode(EmitterState& state) {
 			state.table_buffer_words[i] = load(first + 3);
 		}
 	}
-	state.builder.BeginFunctionPrologue();
 }
 
 }

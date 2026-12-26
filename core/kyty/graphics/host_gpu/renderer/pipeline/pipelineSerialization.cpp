@@ -60,7 +60,7 @@ uint64_t ShaderStoreBuildStamp() {
 		}
 		return static_cast<uint64_t>(KYTY_SHADER_STORE_STAMP);
 	}();
-	return stamp ^ (ShaderRecompiler::StructuredJumpTablesEnabled() ? StructuredJumpTablesStampMask : 0ull);
+	return stamp;
 }
 #else
 uint64_t ShaderStoreBuildStamp() {
@@ -79,7 +79,7 @@ uint64_t ShaderStoreBuildStamp() {
 	std::error_code error;
 	const auto      time  = std::filesystem::last_write_time(path, error).time_since_epoch().count();
 	const uint64_t  stamp = error ? 0ull : static_cast<uint64_t>(time);
-	return stamp ^ (ShaderRecompiler::StructuredJumpTablesEnabled() ? StructuredJumpTablesStampMask : 0ull);
+	return stamp;
 }
 #endif
 

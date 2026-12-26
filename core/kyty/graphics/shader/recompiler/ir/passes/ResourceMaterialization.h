@@ -123,12 +123,6 @@ struct BufferReachDispatch {
 	std::array<uint32_t, 3> groups {};
 	std::array<uint32_t, 3> threads {};
 };
-struct ComputeOverwriteDispatch {
-	std::array<uint32_t, 3> groups {};
-	std::array<uint32_t, 3> threads {};
-	std::array<uint32_t, 3> dispatch_threads {};
-	bool                    use_thread_dimensions = false;
-};
 [[nodiscard]] std::optional<std::pair<uint64_t, uint64_t>> BufferReachBytes(std::span<const BufferReachTerm> reach, uint64_t stride,
                                                                            const BufferReachDispatch& dispatch,
                                                                            std::span<const uint32_t> user_data,
@@ -257,8 +251,7 @@ bool WidenSpecialization(const ResourcePlan& program, const ResourceSnapshot& sn
                          ResourceSpecialization&                             widened);
 #endif
 bool SpecializeDirectResources(const ResourcePlan& program, ResourceSnapshot& snapshot,
-                               ResourceSpecialization& specialization,
-                               const ResourceSpecialization* expected_heap = nullptr);
+                               ResourceSpecialization& specialization);
 bool MaterializeDirectResources(const ResourcePlan& program, const SrtRuntime& runtime,
                                 ResourceSnapshot& snapshot, ResourceSpecialization& specialization);
 

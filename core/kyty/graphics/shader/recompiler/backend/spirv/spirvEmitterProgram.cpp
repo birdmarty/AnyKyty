@@ -287,9 +287,7 @@ std::vector<PhiSlot> PhiSlots(const StructuredFunctionState& structured, const I
 		}
 		const auto* region = found->second;
 		if (std::ranges::any_of(slots, [&](const PhiSlot& slot) { return slot.region == region; })) continue;
-		const auto found_output = std::ranges::find(region->outputs, &phi);
-		EXIT_IF(found_output == region->outputs.end());
-		const auto output = found_output - region->outputs.begin();
+		const auto output = std::ranges::find(region->outputs, &phi) - region->outputs.begin();
 		slots.push_back({index, region, static_cast<size_t>(output)});
 	}
 	return slots;
@@ -345,9 +343,7 @@ void EmitReturn(ValueEmitContext& ctx) {
 }
 
 void EmitStructuredTerminator(ValueEmitContext& ctx, const IR::Block* block) {
-	const auto& term              = block->terminator;
-	const bool  degenerate_branch = term.kind == CFG::TerminatorKind::ConditionalBranch &&
-	                               !term.loop_header && term.true_block == term.false_block;
+	const auto& term       = block->terminator;
 	const auto  emit_merge = [&]() {
 		if (term.loop_header) {
 			const auto* merge = term.merge_block;
@@ -381,10 +377,6 @@ void EmitStructuredTerminator(ValueEmitContext& ctx, const IR::Block* block) {
 				EmitReturn(ctx);
 				return;
 			}
-			if (degenerate_branch) {
-				ctx.state.builder.AddFunction(spv::OpBranch, true_block->Definition());
-				return;
-			}
 			const auto condition = ctx.Def(block->condition);
 			emit_merge();
 			ctx.state.builder.AddFunction(spv::OpBranchConditional, condition,
@@ -410,22 +402,16 @@ uint32_t EmitDispatcherNextPc(ValueEmitContext& ctx, const DispatcherFunctionSta
 	const auto& term = block->terminator;
 	switch (term.kind) {
 		case CFG::TerminatorKind::Branch:
-			if (term.true_block == nullptr) return ConstantU32(ctx.state, UINT32_MAX);
 			EmitDispatcherTarget(ctx, dispatcher, block, term.true_block);
 			return ConstantU32(ctx.state, term.true_block->id);
 		case CFG::TerminatorKind::ConditionalBranch: {
-			if (term.true_block == nullptr && term.false_block == nullptr) {
-				return ConstantU32(ctx.state, UINT32_MAX);
-			}
 			EmitDispatcherTarget(ctx, dispatcher, block, term.true_block);
 			EmitDispatcherTarget(ctx, dispatcher, block, term.false_block);
-			const auto true_id  = term.true_block != nullptr ? term.true_block->id : UINT32_MAX;
-			const auto false_id = term.false_block != nullptr ? term.false_block->id : UINT32_MAX;
 			const auto selected = ctx.state.builder.AllocateId();
 			ctx.state.builder.AddFunction(spv::OpSelect, TypeU32(ctx.state), selected,
 			                              ctx.Def(block->condition),
-			                              ConstantU32(ctx.state, true_id),
-			                              ConstantU32(ctx.state, false_id));
+			                              ConstantU32(ctx.state, term.true_block->id),
+			                              ConstantU32(ctx.state, term.false_block->id));
 			return selected;
 		}
 		case CFG::TerminatorKind::IndirectBranch: {
@@ -436,7 +422,6 @@ uint32_t EmitDispatcherNextPc(ValueEmitContext& ctx, const DispatcherFunctionSta
 			if (!block->indirect_target.IsEmpty()) {
 				const auto selector = ctx.Def(block->indirect_target);
 				for (const auto& branch: term.cases) {
-					if (branch.target == nullptr) continue;
 					const auto match = ctx.state.builder.AllocateId();
 					const auto next  = ctx.state.builder.AllocateId();
 					ctx.state.builder.AddFunction(spv::OpIEqual, TypeBool(ctx.state), match,
@@ -635,7 +620,6 @@ bool PairPureOpcode(IR::ValueOpcode op) {
 		case Op::FPMul64:
 		case Op::FPFma64:
 		case Op::FPRecip64:
-		case Op::FPRecipSqrt64:
 		case Op::FPMin32:
 		case Op::FPMax32:
 		case Op::FPMin64:
@@ -853,26 +837,6 @@ void EmitDispatcherInstruction(ValueEmitContext& ctx, const DispatcherFunctionSt
 template <typename EmitInstruction>
 void EmitBlockInstructions(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& emit_instruction) {
 	ctx.state.current_block = block;
-	ctx.state.centroid_barycentrics = 0;
-	ctx.state.sample_barycentrics   = 0;
-	ctx.state.block_image_heap_entries.clear();
-	ctx.state.label_image_heap_entries.clear();
-	ctx.state.image_heap_entry_label = 0;
-	ctx.state.block_spine_label      = 0;
-	const bool is_clean_entry        = !ctx.state.program.dispatcher_fallback && !ctx.state.program.blocks.empty() &&
-	                                   ctx.state.program.blocks.front()->ImmPredecessors().empty() &&
-	                                   (block == ctx.state.program.blocks.front() ||
-	                                    (ctx.state.program.blocks.size() > 1u && block == ctx.state.program.blocks[1] &&
-	                                     block->ImmPredecessors().size() == 1u &&
-	                                     block->ImmPredecessors().front() == ctx.state.program.blocks.front() &&
-	                                     std::ranges::all_of(*ctx.state.program.blocks.front(), [](const IR::Inst& inst) {
-		                                     return IR::SharedAccessOf(inst.GetOpcode()) == IR::SharedAccess::None &&
-		                                            IR::AddressOpcodeInfoOf(inst.GetOpcode()).access ==
-		                                                IR::AddressAccess::None &&
-		                                            !inst.MayHaveSideEffects();
-	                                     })));
-	ctx.state.lds_sync_state         = is_clean_entry ? EmitterState::LdsSyncState::Clean
-	                                                  : EmitterState::LdsSyncState::Dirty;
 	ctx.state.block_epoch++;
 	bool emitted_non_phi = false;
 	for (const auto& inst: *block) {
@@ -884,9 +848,8 @@ void EmitBlockInstructions(ValueEmitContext& ctx, const IR::Block* block, EmitIn
 			emitted_non_phi = true;
 		}
 		for (uint32_t half = 0; half < ctx.state.lane_count; half++) {
-			auto& lane                  = half == 0 ? ctx : *ctx.other_half;
-			ctx.state.lane_half         = half;
-			ctx.state.block_spine_label = ctx.state.current_label;
+			auto& lane          = half == 0 ? ctx : *ctx.other_half;
+			ctx.state.lane_half = half;
 			if (half == 0 || (inst.GetOpcode() != IR::ValueOpcode::Barrier &&
 			                  inst.GetOpcode() != IR::ValueOpcode::StoreCompletion &&
 			                  inst.GetOpcode() != IR::ValueOpcode::DataCacheInvalidate &&
@@ -896,9 +859,6 @@ void EmitBlockInstructions(ValueEmitContext& ctx, const IR::Block* block, EmitIn
 		}
 		ctx.state.lane_half = 0;
 	}
-	ctx.state.block_spine_label = 0;
-	ctx.state.block_image_heap_entries.clear();
-	ctx.state.label_image_heap_entries.clear();
 }
 
 template <typename EmitInstruction>
@@ -973,8 +933,7 @@ void PatchStructuredPhis(ValueEmitContext& ctx, StructuredFunctionState& structu
 	}
 }
 
-void EmitFunctionEntryValues(EmitterState& state, bool preload_dispatch_extents = false) {
-	state.dispatch_thread_extents = {};
+void EmitFunctionEntryValues(EmitterState& state) {
 	if (state.gds_variable != 0) {
 		state.gds_length = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpArrayLength, TypeU32(state), state.gds_length,
@@ -990,9 +949,6 @@ void EmitFunctionEntryValues(EmitterState& state, bool preload_dispatch_extents 
 		const auto index = EmitAddU32(state, group_x, EmitBinaryU32(state, spv::OpIMul, row, count_x));
 		state.lds_base_dwords = EmitBinaryU32(state, spv::OpIMul, index,
 		                                     ConstantU32(state, LdsDwordCount(state)));
-	}
-	if (preload_dispatch_extents) {
-		EmitDispatchThreadExtents(state);
 	}
 }
 
@@ -1019,13 +975,8 @@ void EmitOutlinedFunction(ValueEmitContext& ctx, OutlinedRegion& region) {
 	if (parameter != 0u) state.builder.AddFunction(spv::OpFunctionParameter, region.input_type, parameter);
 	state.current_block = nullptr;
 	EmitLabel(state, state.builder.AllocateId());
-	EmitFunctionEntryValues(state, false);
+	EmitFunctionEntryValues(state);
 	EmitMemoryBindings(state);
-	std::vector<const IR::Block*> region_blocks;
-	for (const auto* block: program.blocks) {
-		if (region.blocks.contains(block)) region_blocks.push_back(block);
-	}
-	EmitImageHeapBindings(state, region_blocks);
 	uint32_t member = 0;
 	for (const auto* input: region.inputs) {
 		for (uint32_t half = 0; half < lanes; half++) {
@@ -1112,7 +1063,6 @@ void EmitOutlinedFunction(ValueEmitContext& ctx, OutlinedRegion& region) {
 	state.lds_base_dwords = 0;
 	state.memory_byte_offsets.clear();
 	state.memory_byte_sizes.clear();
-	ClearImageHeapBindings(state);
 	for (const auto* block: program.blocks) {
 		for (const auto& inst: *block) {
 			if (!region.blocks.contains(block) && inst.Definition(0) != 0u &&
@@ -2087,7 +2037,7 @@ void EmitProgram(EmitterState& state) {
 			    lane.relative_vgpr_variable, spv::StorageClassFunction);
 		}
 	}
-	EmitFunctionEntryValues(state, true);
+	EmitFunctionEntryValues(state);
 	StoreMirrorMetadata(state);
 	if (state.pixel_valid_mask_variable != 0) {
 		state.builder.AddFunction(spv::OpStore, state.pixel_valid_mask_variable,
@@ -2096,17 +2046,6 @@ void EmitProgram(EmitterState& state) {
 	InitializeRayQueryVariables(state);
 	EmitTableMode(state);
 	EmitMemoryBindings(state);
-	if (regions.empty()) {
-		EmitImageHeapBindings(state, program.blocks);
-	} else {
-		std::vector<const IR::Block*> main_blocks;
-		for (const auto* block: program.blocks) {
-			const bool outlined = std::ranges::any_of(
-			    regions, [&](const OutlinedRegion& r) { return r.blocks.contains(block); });
-			if (!outlined) main_blocks.push_back(block);
-		}
-		EmitImageHeapBindings(state, main_blocks);
-	}
 	if (program.blocks.empty()) {
 		EmitReturn(ctx);
 	} else if (state.program.dispatcher_fallback) {
@@ -2115,7 +2054,6 @@ void EmitProgram(EmitterState& state) {
 		EmitStructuredFunction(ctx, regions);
 	}
 	state.builder.AddFunction(spv::OpFunctionEnd);
-	ClearImageHeapBindings(state);
 	state.current_block = nullptr;
 	if (state.program.stage == ShaderType::Mesh) {
 		EmitMeshEntryPoint(state);

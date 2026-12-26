@@ -110,14 +110,8 @@ private:
 
 enum class RuntimeValueType { Any, Integer, ImmutableInteger };
 
-struct HostLoad {
-	const Inst*        load = nullptr;
-	std::vector<Value> lane_masks;
-};
-
 bool ValidateRuntimeValue(const ResourcePlan& program, Value value,
-                          RuntimeValueType       type       = RuntimeValueType::Any,
-                          std::vector<HostLoad>* host_loads = nullptr);
+                          RuntimeValueType type = RuntimeValueType::Any);
 class RuntimeValueValidator {
 public:
 	explicit RuntimeValueValidator(const ResourcePlan& program);
@@ -163,19 +157,12 @@ enum class SrtWalkerPage : uint8_t { Direct, Backing, PerLoad };
 struct SrtWalkerGuestMemory {
 	SrtWalkerPage (*page)(uint64_t address, bool ahead, const uint8_t*& backing) = nullptr;
 	bool (*read)(uint64_t address, uint32_t& value, bool ahead, const uint8_t* backing) = nullptr;
-	bool (*read_line)(uint64_t address, uint32_t& value, bool ahead, const uint8_t* backing,
-	                  bool& line_clean) = nullptr;
-#if defined(ANYPS5_KYTY)
-	bool (*read_line_nonblocking)(uint64_t address, uint32_t& value, const uint8_t* backing,
-	                              bool& line_clean) = nullptr;
-#endif
 };
 void SetSrtWalkerGuestMemory(const SrtWalkerGuestMemory& memory);
 #if defined(ANYPS5_KYTY)
 [[nodiscard]] std::vector<uint64_t>& SrtDeferredLoadsOfThread();
 [[nodiscard]] std::vector<std::pair<uint64_t, uint32_t>>& SrtDeferredSlotsOfThread();
 [[nodiscard]] std::vector<uint64_t>& SrtAroundLoadsOfThread();
-[[nodiscard]] std::vector<uint64_t>& SrtAroundPagesOfThread();
 #endif
 uint32_t SrtWalkerLoadLength(uint64_t rip);
 uint32_t SrtWalkerAheadLoadLength(uint64_t rip, uint64_t address);

@@ -505,7 +505,7 @@ void InstallGpuResources(Graphics::RenderContext* resources) {
 #if defined(ANYPS5_KYTY)
 	if (resources != nullptr) {
 		Graphics::ShaderRecompiler::IR::SetSrtWalkerGuestMemory(
-		    {&WalkerGuestPage, &WalkerGuestRead, &WalkerGuestReadLine, &WalkerGuestReadLineNonBlocking});
+		    {&WalkerGuestPage, &WalkerGuestRead});
 	}
 #endif
 }

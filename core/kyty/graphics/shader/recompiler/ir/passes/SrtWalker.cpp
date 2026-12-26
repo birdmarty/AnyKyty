@@ -62,7 +62,7 @@ bool IsRawRead(const ResourcePlan& values, const Inst& inst) {
 	}
 	if (inst.NumArgs() != 5u || memory.kind != ResourceKind::Buffer || memory.typed ||
 	    memory.formatted || memory.coherent || memory.data_bits != 32u ||
-	    memory.data_dwords != 1u || memory.idxen || memory.offen || memory.offset % 4u != 0u ||
+	    memory.data_dwords != 1u || memory.idxen || memory.offen || memory.offset != 0u ||
 	    inst.Arg(4).GetType() != Type::U1) {
 		return false;
 	}
@@ -187,19 +187,15 @@ SrtWalkerGuestMemory    g_guest_memory;
 std::atomic_bool        g_guest_memory_set {false};
 thread_local uint64_t   t_walk = 0;
 struct WalkerPageAnswer {
-	uint64_t       walk         = 0;
-	uint64_t       page         = ~uint64_t {0};
-	uint64_t       clean_lines  = 0;
-	SrtWalkerPage  kind         = SrtWalkerPage::Direct;
-	bool           around_noted = false;
-	const uint8_t* backing      = nullptr;
+	uint64_t       walk    = 0;
+	uint64_t       page    = ~uint64_t {0};
+	SrtWalkerPage  kind    = SrtWalkerPage::Direct;
+	const uint8_t* backing = nullptr;
 };
-constexpr size_t WalkerPageAnswerSlots = 256u;
 struct WalkerThreadScratch {
-	std::array<WalkerPageAnswer, WalkerPageAnswerSlots> page_answers;
+	std::array<WalkerPageAnswer, 4> page_answers;
 #if defined(ANYPS5_KYTY)
 	std::vector<uint64_t>                      around_loads;
-	std::vector<uint64_t>                      around_pages;
 	std::vector<uint64_t>                      deferred_loads;
 	std::vector<std::pair<uint64_t, uint32_t>> deferred_slots;
 #endif
@@ -218,20 +214,7 @@ struct WalkerCachedPage {
 	uint64_t       page    = ~uint64_t {0};
 	const uint8_t* backing = nullptr;
 };
-constexpr uint32_t WalkerPageCacheSlots = 32;
-constexpr uint32_t WalkerPageCacheHash  = 0x9e3779b1u;
-constexpr uint32_t WalkerPageCacheShift = 27u;
-static_assert(sizeof(WalkerCachedPage) == 16u);
-static_assert(WalkerPageCacheSlots == (1u << (32u - WalkerPageCacheShift)));
-
-size_t WalkerPageAnswerSlot(uint64_t page_index) noexcept {
-	return static_cast<size_t>((page_index * 0x9e3779b97f4a7c15ull) >> 56u);
-}
-
-uint32_t WalkerPageCacheSlot(uint64_t page_index) noexcept {
-	const uint32_t folded = static_cast<uint32_t>(page_index ^ (page_index >> 20u));
-	return (folded * WalkerPageCacheHash) >> WalkerPageCacheShift;
-}
+constexpr uint32_t WalkerPageCacheSlots = 4;
 
 #if defined(ANYPS5_KYTY)
 thread_local bool t_walker_around     = false;
@@ -260,25 +243,18 @@ uint64_t KYTY_SYSV_ABI ProbeGuestLoad(uint64_t address, WalkerCachedPage* cache)
 	if (!g_guest_memory_set.load(std::memory_order_acquire)) {
 		return 0;
 	}
-	const auto page       = address & ~(PageSize - 1);
-	const auto page_index = page >> 12u;
-	auto&      scratch    = WalkerScratch();
-	auto&      answer     = scratch.page_answers[WalkerPageAnswerSlot(page_index)];
+	const auto page   = address & ~(PageSize - 1);
+	auto&      scratch = WalkerScratch();
+	auto&      answer  = scratch.page_answers[(page / PageSize) % scratch.page_answers.size()];
 	if (answer.walk != t_walk || answer.page != page) {
 		answer = {.walk = t_walk, .page = page};
 		answer.kind = g_guest_memory.page(address, t_walker_ahead, answer.backing);
-#if defined(ANYPS5_KYTY)
-		if (t_walker_around && answer.kind == SrtWalkerPage::Backing) {
-			answer.around_noted = true;
-			scratch.around_pages.push_back(page);
-		}
-#endif
 	}
 	uint32_t value = 0;
 	if (cache != nullptr && answer.kind != SrtWalkerPage::PerLoad &&
 	    !(t_walker_ahead && t_pending_write != nullptr)) {
-		auto& slot   = cache[WalkerPageCacheSlot(page_index)];
-		slot.page    = page_index;
+		auto& slot   = cache[(page / PageSize) % WalkerPageCacheSlots];
+		slot.page    = page / PageSize;
 		slot.backing = answer.kind == SrtWalkerPage::Backing ? answer.backing : nullptr;
 	}
 	switch (answer.kind) {
@@ -289,36 +265,8 @@ uint64_t KYTY_SYSV_ABI ProbeGuestLoad(uint64_t address, WalkerCachedPage* cache)
 		case SrtWalkerPage::PerLoad: break;
 	}
 #if defined(ANYPS5_KYTY)
-	const uint64_t line_bit = uint64_t {1} << ((address & (PageSize - 1u)) >> 6u);
-	if (answer.backing != nullptr && (answer.clean_lines & line_bit) != 0u) {
-		std::memcpy(&value, answer.backing + (address - page), sizeof(value));
-		if (t_walker_around && !answer.around_noted) {
-			answer.around_noted = true;
-			scratch.around_pages.push_back(page);
-		}
-		return uint64_t {1} << 32u | value;
-	}
-	bool line_clean = false;
-	const bool read_ok =
-	    (!t_walker_ahead && t_allow_defer_probe && g_guest_memory.read_line_nonblocking != nullptr)
-	        ? g_guest_memory.read_line_nonblocking(address, value, answer.backing, line_clean)
-	        : (g_guest_memory.read_line != nullptr
-	               ? g_guest_memory.read_line(address, value, t_walker_ahead, answer.backing, line_clean)
-	               : g_guest_memory.read(address, value, t_walker_ahead, answer.backing));
-	if (read_ok) {
-		if (line_clean && answer.backing != nullptr) {
-			answer.clean_lines |= line_bit;
-		}
-		if (t_walker_around) {
-			if (line_clean) {
-				if (!answer.around_noted) {
-					answer.around_noted = true;
-					scratch.around_pages.push_back(page);
-				}
-			} else {
-				scratch.around_loads.push_back(address);
-			}
-		}
+	if (g_guest_memory.read(address, value, t_walker_ahead, answer.backing)) {
+		if (t_walker_around) WalkerScratch().around_loads.push_back(address);
 		return uint64_t {1} << 32u | value;
 	}
 	if (t_walker_ahead || t_allow_defer_probe) {
@@ -369,15 +317,13 @@ void LoadGuest(Xbyak::CodeGenerator& code, size_t cache, [[maybe_unused]] uint32
 	Xbyak::Label direct, done, slow;
 	code.mov(code.rax, code.r10);
 	code.shr(code.rax, 12);
-	code.mov(code.r11, code.rax);
-	code.shr(code.r11, 20);
-	code.xor_(code.r11d, code.eax);
-	code.imul(code.r11d, code.r11d, static_cast<int>(WalkerPageCacheHash));
-	code.shr(code.r11d, WalkerPageCacheShift);
+	code.mov(code.r11d, code.eax);
+	code.and_(code.r11d, WalkerPageCacheSlots - 1u);
 	code.shl(code.r11d, 4);
-	code.cmp(code.rax, code.qword[code.rdx + code.r11 + cache]);
+	code.add(code.r11, code.rdx);
+	code.cmp(code.rax, code.qword[code.r11 + cache]);
 	code.jne(slow, Xbyak::CodeGenerator::T_NEAR);
-	code.mov(code.rcx, code.qword[code.rdx + code.r11 + cache + 8]);
+	code.mov(code.rcx, code.qword[code.r11 + cache + 8]);
 	code.test(code.rcx, code.rcx);
 	code.jz(direct, Xbyak::CodeGenerator::T_NEAR);
 	code.mov(code.r9d, code.r10d);
@@ -450,9 +396,8 @@ void SkipZeroTestedLoad(Xbyak::CodeGenerator& code, const Xbyak::RegExp& address
 class RuntimeValidator {
 public:
 	explicit RuntimeValidator(const ResourcePlan& program, RuntimeValueType type,
-	                          bool                   wave_uniform = false,
-	                          std::vector<HostLoad>* host_loads   = nullptr)
-	    : m_program(program), m_type(type), m_wave_uniform(wave_uniform), m_host_loads(host_loads) {}
+	                          bool wave_uniform = false)
+	    : m_program(program), m_type(type), m_wave_uniform(wave_uniform) {}
 
 	bool Run(Value value) {
 		m_inserted.clear();
@@ -566,7 +511,7 @@ private:
 		if (require_uniform && !m_active_mask.IsEmpty() && value == m_active_mask) return true;
 		if (IsDispatchBoundTest(value)) return true;
 		const uint8_t valid_bit = require_uniform ? ValidatedUniform : ValidatedDependencies;
-		const bool    cacheable = !require_uniform || (m_active_mask.IsEmpty() && m_lane_masks.empty());
+		const bool    cacheable = !require_uniform || m_active_mask.IsEmpty();
 		auto&         flags     = m_states.Emplace(inst);
 		if (cacheable && (flags & valid_bit) != 0u) return true;
 		if ((flags & Visiting) != 0u) {
@@ -664,9 +609,7 @@ private:
 			}
 			const auto active_mask = m_active_mask;
 			m_active_mask          = inst->Arg(1).Resolve();
-			m_lane_masks.push_back(m_active_mask);
 			const bool valid       = Validate(inst->Arg(0));
-			m_lane_masks.pop_back();
 			m_active_mask          = active_mask;
 			return finish(valid);
 		}
@@ -687,11 +630,6 @@ private:
 				return finish(false);
 			}
 			if (op == ValueOpcode::LoadBufferU32) {
-				if (m_host_loads != nullptr) {
-					m_host_loads->push_back({inst, m_lane_masks});
-				} else if (m_program.memory_info[inst->Flags<MemoryFlags>().index].offset != 0u) {
-					return finish(false);
-				}
 				const auto guard = inst->Arg(4).Resolve();
 				return finish(Validate(inst->Arg(0)) &&
 				              ((!m_active_mask.IsEmpty() && guard == m_active_mask) || Validate(guard)));
@@ -729,9 +667,7 @@ private:
 	const ResourcePlan&             m_program;
 	RuntimeValueType                m_type;
 	bool                            m_wave_uniform;
-	std::vector<HostLoad>*          m_host_loads;
 	Value                           m_active_mask;
-	std::vector<Value>              m_lane_masks;
 	InstStateTable                            m_states;
 	std::vector<std::pair<bool, const Inst*>> m_inserted;
 	size_t                                    m_lane_reads = 0;
@@ -965,7 +901,6 @@ private:
 		EXIT("missing SRT base slot\n");
 	}
 	Memo                                              m_memo;
-	std::unordered_map<const Inst*, Value>            m_invariant_phis;
 	std::vector<Value>                                m_outputs;
 	std::vector<std::vector<uint32_t>>                m_output_gates;
 	std::vector<BaseSlot>                             m_bases;
@@ -1033,12 +968,6 @@ void WalkerCompiler::Consume(std::vector<std::vector<uint32_t>>& gates) {
 		AddOutput(fill.pattern_size, UINT32_MAX);
 		AddOutput(fill.element_count, UINT32_MAX);
 		for (const auto value: fill.values) AddOutput(value, UINT32_MAX);
-		for (const auto value: fill.image_offsets) AddOutput(value, UINT32_MAX);
-		for (const auto value: fill.image_extents) AddOutput(value, UINT32_MAX);
-	}
-	for (const auto& overwrite: m_plan.image_overwrites) {
-		for (const auto value: overwrite.image_offsets) AddOutput(value, UINT32_MAX);
-		for (const auto value: overwrite.image_extents) AddOutput(value, UINT32_MAX);
 	}
 }
 
@@ -1276,9 +1205,8 @@ WalkerCompiler::Ref WalkerCompiler::Evaluate(Value value, uint32_t context) {
 		case ValueOpcode::GetShaderBase: return {{Kind::ShaderBase}};
 		case ValueOpcode::Phi:
 			if (!m_plan.control_phi_predecessors.contains(inst)) {
-				const auto [invariant, inserted] = m_invariant_phis.try_emplace(inst);
-				if (inserted) invariant->second = ResolveInvariantPhi(m_plan, value);
-				return invariant->second.IsEmpty() ? Ref {} : Evaluate(invariant->second, context);
+				const auto invariant = ResolveInvariantPhi(m_plan, value);
+				return invariant.IsEmpty() ? Ref {} : Evaluate(invariant, context);
 			}
 			break;
 		default: break;
@@ -1727,10 +1655,6 @@ void WalkerCompiler::EmitRead(const Node& node, uint32_t index) {
 				c.jz(zero, Near);
 			}
 			c.and_(c.r11d, 0x3fffu);
-			if (vector && immediate > 0) {
-				c.cmp(c.r11d, static_cast<uint32_t>(immediate));
-				c.jbe(zero, Near);
-			}
 			Load(c.rcx, args[3]);
 			if (vector) {
 				c.test(c.ecx, c.ecx);
@@ -2011,9 +1935,9 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 		c.mov(c.qword[At(entry.slot)], c.rax);
 	}
 	if (m_has_guest_load) {
-		c.mov(c.rax, -1);
 		for (uint32_t slot = 0; slot < WalkerPageCacheSlots; ++slot) {
-			c.mov(c.qword[At(m_page_cache + slot * static_cast<uint32_t>(sizeof(WalkerCachedPage)))], c.rax);
+			c.mov(c.qword[At(m_page_cache + slot * static_cast<uint32_t>(sizeof(WalkerCachedPage)))], -1);
+			c.mov(c.qword[At(m_page_cache + slot * static_cast<uint32_t>(sizeof(WalkerCachedPage)) + 8u)], 0);
 		}
 	}
 	Zero(m_reach, m_states_end - m_reach);
@@ -2559,9 +2483,8 @@ bool IsDispatchBoundTest(Value value) {
 	       global->Arg(1).Resolve() == extent->Arg(0).Resolve();
 }
 
-bool ValidateRuntimeValue(const ResourcePlan& program, Value value, RuntimeValueType type,
-                          std::vector<HostLoad>* host_loads) {
-	return RuntimeValidator(program, type, false, host_loads).Run(value);
+bool ValidateRuntimeValue(const ResourcePlan& program, Value value, RuntimeValueType type) {
+	return RuntimeValidator(program, type).Run(value);
 }
 
 struct RuntimeValueValidator::Impl {
@@ -2605,10 +2528,6 @@ std::vector<std::pair<uint64_t, uint32_t>>& SrtDeferredSlotsOfThread() {
 
 std::vector<uint64_t>& SrtAroundLoadsOfThread() {
 	return WalkerScratch().around_loads;
-}
-
-std::vector<uint64_t>& SrtAroundPagesOfThread() {
-	return WalkerScratch().around_pages;
 }
 #endif
 

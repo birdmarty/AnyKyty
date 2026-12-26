@@ -7,7 +7,6 @@
 
 #include <array>
 #include <utility>
-#include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::Frontend {
 
@@ -44,11 +43,6 @@ public:
 	                        IR::Block& info);
 
 private:
-	IR::U1 NativeBranchCondition(uint32_t block_id, CFG::BranchCondition kind);
-	IR::U1 SelectorInCondition(const CFG::Graph& graph, uint32_t block_id,
-	                           const CFG::ConditionExpression& value);
-	IR::U1 JoinBalancedOr(std::vector<IR::U1> terms);
-	IR::U1 ConditionExpressionValue(const CFG::Graph& graph, uint32_t block_id, uint32_t index);
 	Decoder::Operand DestinationOperand(const Decoder::Instruction& inst);
 	Decoder::Operand OffsetOperand(const Decoder::Operand& operand, uint32_t offset);
 	Decoder::Operand ScalarDestinationOperand(const Decoder::Operand& operand, uint32_t offset);
@@ -86,8 +80,7 @@ private:
 	IR::U1  ReadMaskValid(const Decoder::Operand& operand);
 	void    WriteMask(const Decoder::Operand& operand, IR::U1 value,
 	                  const std::array<IR::U32, 2>& mask, bool write_64 = false);
-	void    WriteVectorMask(const Decoder::Instruction& inst, const Decoder::Operand& operand,
-	                        IR::U1 value);
+	void    WriteVectorMask(const Decoder::Operand& operand, IR::U1 value);
 
 	IR::MemoryFlags AddMemoryInfo(const IR::MemoryInfo& memory, uint32_t pc);
 	IR::ExportFlags AddExportInfo(const Decoder::Instruction& inst);

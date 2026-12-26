@@ -24,7 +24,6 @@
 #include "graphics/shader/recompiler/ir/passes/RelativeVgprLowering.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
-#include "graphics/shader/recompiler/ir/passes/SelectForwarding.h"
 #include "graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h"
 #include "graphics/shader/recompiler/ir/passes/SsaRewrite.h"
 
@@ -35,13 +34,11 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <string_view>
 #include <fmt/format.h>
 #include <map>
 #include <mutex>
 #include <span>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -61,26 +58,6 @@ std::string MakeIrDump(std::string_view cfg, const IR::Program& ir) {
 	                    ir.dispatcher_fallback ? "dispatcher" : "structured", ir.scratch_dwords);
 	dump += IR::ProgramToString(ir);
 	return dump;
-}
-
-void LogJumpTables(const CompileOptions& options, const Decoder::Program& decoded,
-                   const CFG::Graph& native, const char* mode) {
-	if (!CFG::HasJumpTable(native)) return;
-	const bool linked_calls = std::ranges::any_of(decoded.instructions, [](const auto& inst) {
-		return inst.opcode == Decoder::Opcode::S_SWAPPC_B64 && inst.branch_target != UINT32_MAX;
-	});
-	for (const auto& block: native.blocks) {
-		const auto& term = block.terminator;
-		if (term.kind != CFG::TerminatorKind::IndirectBranch) continue;
-		const bool has_jump = block.inst_begin < block.inst_end &&
-		                      block.inst_end <= decoded.instructions.size();
-		const auto jump_pc  = has_jump ? decoded.instructions[block.inst_end - 1u].pc : UINT32_MAX;
-		LOGF("ShaderRecompiler %s jump table: hash=0x%016" PRIx64 " mode=%s block=%" PRIu32
-		     " pc=0x%08" PRIx32 " targets=%" PRIu64 " cases=%" PRIu64 " linked_calls=%u\n",
-		     StageName(options.stage), options.shader_hash, mode, block.id, jump_pc,
-		     static_cast<uint64_t>(term.indirect_targets.size()),
-		     static_cast<uint64_t>(term.indirect_selector_values.size()), linked_calls ? 1u : 0u);
-	}
 }
 
 void LogDispatcherFallback(const CompileOptions& options, const CFG::Graph& cfg, const char* phase) {
@@ -143,59 +120,26 @@ bool DispatchBoundOnly(IR::Value value, std::vector<const IR::Inst*>& visiting) 
 	return bound;
 }
 
-struct DispatchBoundStripResult {
-	IR::Value value;
-	bool      changed = false;
-};
-
-struct LogicalAndLocation {
-	IR::Block*          block {};
-	IR::Block::iterator it {};
-};
-
-DispatchBoundStripResult StripDispatchBound(
-    IR::Value value, std::unordered_map<const IR::Inst*, DispatchBoundStripResult>& cache,
-    const std::unordered_map<const IR::Inst*, LogicalAndLocation>& locations, uint32_t depth = 0) {
+void CollectConjunction(IR::Value value, bool& bounded, std::vector<IR::Value>& others) {
 	value = value.Resolve();
-	if (value == IR::Value(true)) return {IR::Value(true), false};
+	if (value == IR::Value(true)) return;
 	std::vector<const IR::Inst*> visiting;
-	if (DispatchBoundOnly(value, visiting)) return {IR::Value(true), true};
+	if (DispatchBoundOnly(value, visiting)) {
+		bounded = true;
+		return;
+	}
 	const auto* inst = value.TryInstruction();
-	if (inst == nullptr || inst->GetOpcode() != IR::ValueOpcode::LogicalAnd || depth >= 64u) {
-		return {value, false};
+	if (inst != nullptr && inst->GetOpcode() == IR::ValueOpcode::LogicalAnd) {
+		CollectConjunction(inst->Arg(0), bounded, others);
+		CollectConjunction(inst->Arg(1), bounded, others);
+		return;
 	}
-	if (const auto found = cache.find(inst); found != cache.end()) {
-		return found->second;
-	}
-	const auto lhs = StripDispatchBound(inst->Arg(0), cache, locations, depth + 1u);
-	const auto rhs = StripDispatchBound(inst->Arg(1), cache, locations, depth + 1u);
-	DispatchBoundStripResult result {value, false};
-	if (lhs.changed || rhs.changed) {
-		const auto subsumes = [](IR::Value container, IR::Value needle) {
-			const auto* c = container.Resolve().TryInstruction();
-			return c != nullptr && c->GetOpcode() == IR::ValueOpcode::LogicalAnd &&
-			       (c->Arg(0).Resolve() == needle || c->Arg(1).Resolve() == needle);
-		};
-		if (lhs.value == IR::Value(true) || lhs.value == rhs.value || subsumes(rhs.value, lhs.value)) {
-			result = {rhs.value, true};
-		} else if (rhs.value == IR::Value(true) || subsumes(lhs.value, rhs.value)) {
-			result = {lhs.value, true};
-		} else if (const auto loc = locations.find(inst); loc != locations.end()) {
-			auto& inserted = *loc->second.block->PrependNewInst(
-			    loc->second.it, IR::ValueOpcode::LogicalAnd, {lhs.value, rhs.value});
-			result = {IR::Value(&inserted), true};
-		}
-	}
-	cache.emplace(inst, result);
-	return result;
+	others.push_back(value);
 }
 
 bool SelectInsideDispatchBound(IR::Program& program) {
 	if (program.stage != ShaderType::Compute) return false;
-	bool                                                           changed            = false;
-	bool                                                           indexed_and_insts  = false;
-	std::unordered_map<const IR::Inst*, LogicalAndLocation>        locations;
-	std::unordered_map<const IR::Inst*, DispatchBoundStripResult>  cache;
+	bool changed = false;
 	for (auto* block: program.blocks) {
 		for (auto it = block->begin(); it != block->end(); ++it) {
 			constexpr uint64_t RelativeWrite = IR::RelativeVgprMark | IR::RelativeVgprWrite;
@@ -203,19 +147,15 @@ bool SelectInsideDispatchBound(IR::Program& program) {
 			if (it->GetOpcode() != IR::ValueOpcode::SelectU32 ||
 			    (flags != IR::ExecMaskedWrite && (flags & RelativeWrite) != RelativeWrite))
 				continue;
-			if (!indexed_and_insts) {
-				indexed_and_insts = true;
-				for (auto* scan_block: program.blocks) {
-					for (auto scan_it = scan_block->begin(); scan_it != scan_block->end(); ++scan_it) {
-						if (scan_it->GetOpcode() == IR::ValueOpcode::LogicalAnd) {
-							locations.emplace(&*scan_it, LogicalAndLocation {scan_block, scan_it});
-						}
-					}
-				}
+			bool                   bounded = false;
+			std::vector<IR::Value> others;
+			CollectConjunction(it->Arg(0), bounded, others);
+			if (!bounded) continue;
+			auto condition = others.empty() ? IR::Value(true) : others.front();
+			for (size_t index = 1; index < others.size(); ++index) {
+				condition = IR::Value(&*block->PrependNewInst(it, IR::ValueOpcode::LogicalAnd, {condition, others[index]}));
 			}
-			const auto stripped = StripDispatchBound(it->Arg(0), cache, locations);
-			if (!stripped.changed) continue;
-			it->SetArg(0, stripped.value);
+			it->SetArg(0, condition);
 			changed = true;
 		}
 	}
@@ -399,12 +339,8 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	     static_cast<uint64_t>(native_cfg.blocks.size()),
 	     static_cast<uint64_t>(native_cfg.natural_loops.size()),
 	     static_cast<uint64_t>(native_cfg.back_edges.size()), phase_ms());
-	if (!options.structured_jump_tables && CFG::HasJumpTable(native_cfg) && !native_cfg.irreducible) {
-		CFG::ForceJumpTableDispatcher(native_cfg, "structured jump tables are not enabled");
-	}
 	if (native_cfg.irreducible) {
 		LogDispatcherFallback(options, native_cfg, "build");
-		LogJumpTables(options, decoded, native_cfg, "dispatcher");
 	} else {
 		LOGF("ShaderRecompiler %s phase begin: hash=0x%016" PRIx64 " CFG Structurize\n", stage,
 		     options.shader_hash);
@@ -414,14 +350,11 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 			native_cfg.failure_kind = structured_cfg.failure_kind;
 			native_cfg.failure_block = structured_cfg.failure_block;
 			native_cfg.unsupported_reason = structured_cfg.unsupported_reason;
-			native_cfg.irreducible |= CFG::HasJumpTable(native_cfg);
 			LogDispatcherFallback(options, native_cfg, "structurize");
-			LogJumpTables(options, decoded, native_cfg, "dispatcher");
 		} else {
 			selected_cfg = &structured_cfg;
 			LOGF("ShaderRecompiler %s structured CFG success: blocks=%" PRIu64 "\n", stage,
 			     static_cast<uint64_t>(selected_cfg->blocks.size()));
-			LogJumpTables(options, decoded, native_cfg, "structured");
 		}
 		LOGF("ShaderRecompiler %s phase end: hash=0x%016" PRIx64 " CFG Structurize blocks=%" PRIu64
 		     " loops=%" PRIu64 " elapsed_ms=%" PRIu64 "\n",
@@ -669,9 +602,6 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		IR::RemoveIdentities(ir);
 		IR::EliminateDeadCode(ir.blocks);
 	}
-	if (IR::ForwardGuardedSelects(ir.blocks) != 0) {
-		IR::EliminateDeadCode(ir.blocks);
-	}
 
 	std::vector<IR::Block*> bounded_walks;
 	if (!options.rt_emulation) {
@@ -784,18 +714,6 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		result.ir_dump      = std::move(ir_dump);
 	}
 	return result;
-}
-
-bool StructuredJumpTablesEnabled() {
-	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_STRUCTURED_JUMP_TABLES");
-		const bool  on    = value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
-		if (on) {
-			Log::WriteToConsoleAndLog("structured jump tables: on\n");
-		}
-		return on;
-	}();
-	return enabled;
 }
 
 }

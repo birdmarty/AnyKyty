@@ -38,9 +38,9 @@ bool TableBufferSpecialized(const ShaderRecompiler::IR::BufferResource&         
 		packed_stride |= ShaderRecompiler::IR::StructuredBufferBounds;
 	if (descriptor.OutOfBounds() == 3u)
 		packed_stride |= ShaderRecompiler::IR::ExactBufferBounds;
-	if (descriptor.ChecksIndex() &&
-	    descriptor.GetSize() <= ShaderRecompiler::IR::BufferResource::MaxIndexCheckedSize)
-		packed_stride |= ShaderRecompiler::IR::BufferResource::IndexCheckBit;
+	if (false &&
+	    descriptor.GetSize() <= 0u)
+		packed_stride |= 0u;
 	if (!vector_access) packed_stride = 0u;
 	const bool any_stride = !swizzle && (specialized.packed_stride & (1u << 14u)) == 0u &&
 	                        resource.indirect_root == ShaderRecompiler::IR::BufferResource::NoIndirectBuffer &&
@@ -2028,7 +2028,8 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			block[plan.BufferDword(i) + 3] = word;
 			block[plan.BufferDword(i) + 4] = stride;
 		}
-		for (size_t h = 0; h < plan.heap_images.size(); ++h) {
+#if 0
+		for (size_t h = 0; h < 0u; ++h) {
 			const auto& heap = plan.heap_images[h];
 			const auto  eval_word = [&](const ShaderRecompiler::IR::TablePlan::Operand& operand) -> uint32_t {
 				if (operand.kind == Kind::Immediate) return operand.value;
@@ -2149,6 +2150,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			block[at + 1] = static_cast<uint32_t>(view.slots);
 			block[at + 2] = static_cast<uint32_t>(view.slots >> 32u);
 		}
+#endif
 		if (plan.BlockDwords() != 0) {
 			const auto bytes = block.size() * sizeof(uint32_t);
 			std::optional<uint64_t> copied;
@@ -2930,6 +2932,7 @@ void RenderExecutor::TableRuns(TablePair& pair) {
 		if (pair.programs[st] == nullptr) continue;
 		const auto&           program = *pair.programs[st];
 		const auto&           plan    = program.table_plan;
+#if 0
 		if (!plan.heap_images.empty()) {
 			pair.uses_image_heap = true;
 			pair.heap_profiles[st].reserve(plan.heap_images.size());
@@ -2946,6 +2949,7 @@ void RenderExecutor::TableRuns(TablePair& pair) {
 				}
 			}
 		}
+#endif
 		std::vector<uint32_t> levels(plan.slots.size(), 0);
 		const auto            same = [](const ShaderRecompiler::IR::TablePlan::Operand& a,
 		                     const ShaderRecompiler::IR::TablePlan::Operand& b) {
@@ -3230,10 +3234,10 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 					std::copy_n(stage.resources->buffers[i].dwords.begin(), 4, descriptor.fields);
 					if (descriptor.Type() != 0) descriptor = {};
 					stride = (stride & ~(BufferStrideMask | StructuredBufferBounds | ExactBufferBounds |
-					                     BufferResource::IndexCheckBit)) |
+					                     0u)) |
 					         RuntimeStrideData(descriptor);
-					if (descriptor.ChecksIndex() && descriptor.GetSize() <= BufferResource::MaxIndexCheckedSize) {
-						stride |= BufferResource::IndexCheckBit;
+					if (false && descriptor.GetSize() <= 0u) {
+						stride |= 0u;
 					}
 				}
 			}

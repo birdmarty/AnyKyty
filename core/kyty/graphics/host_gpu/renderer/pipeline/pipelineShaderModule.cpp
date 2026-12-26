@@ -141,7 +141,6 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	        .compute_derivative_linear = graphics.compute_derivative_linear_enabled,
 	        .lds_lane_sync          = LdsLaneSyncEnabled(),
 	        .native_float16         = graphics.shader_float16_enabled,
-	        .float16_rte            = graphics.shader_float16_rte_enabled,
 	        .f32_product_no_contraction = F32ProductNoContractionEnabled(),
 	        .subgroup_arithmetic = bool(operations & vk::SubgroupFeatureFlagBits::eArithmetic),
 	        .subgroup_ballot     = bool(operations & vk::SubgroupFeatureFlagBits::eBallot),
@@ -151,8 +150,7 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	        .shader_resource_min_lod = graphics.shader_resource_min_lod_enabled,
 	        .mesh_lds_padding = graphics.fn_get_shader_info != nullptr,
 	        .maximal_reconvergence = graphics.maximal_reconvergence_enabled,
-	        .subgroup_extended_types = graphics.subgroup_extended_types_enabled,
-	        .select_guarded_loads    = SelectGuardedLoadsEnabled()};
+	        .subgroup_extended_types = graphics.subgroup_extended_types_enabled};
 }
 
 std::vector<uint8_t> StoreHeader(const GraphicContext& graphics, uint64_t stamp) {

@@ -92,7 +92,6 @@ constexpr OpcodeMap VOP1_OPCODE_LIST[] = {
     {0x18u, Opcode::V_CEIL_F64},
     {0x1au, Opcode::V_FLOOR_F64},
     {0x2fu, Opcode::V_RCP_F64},
-    {0x31u, Opcode::V_RSQ_F64},
     {0x05u, Opcode::V_CVT_F32_I32},
     {0x06u, Opcode::V_CVT_F32_U32},
     {0x07u, Opcode::V_CVT_U32_F32},
@@ -374,13 +373,12 @@ constexpr OpcodeMap VOP3P_OPCODE_LIST[] = {
 constexpr auto VOP3P_OPS = Detail::MakeOpcodeTable<0x80>(VOP3P_OPCODE_LIST);
 
 bool IsVop2LiteralMadOpcode(uint32_t opcode) {
-	return opcode == 0x20u || opcode == 0x21u || opcode == 0x2cu || opcode == 0x2du ||
-	       opcode == 0x37u || opcode == 0x38u;
+	return opcode == 0x20u || opcode == 0x21u || opcode == 0x2cu || opcode == 0x2du;
 }
 
 bool IsUnsupportedVop3EncodedVop2Alias(uint32_t opcode) {
 	return IsVop2LiteralMadOpcode(opcode) || opcode == 0x02u || opcode == 0x39u ||
-	       opcode == 0x3au || opcode == 0x3cu;
+	       opcode == 0x3au;
 }
 
 bool IsVop3EncodedVopc(uint32_t opcode) {
@@ -477,9 +475,9 @@ bool IsVopcCompareExec(Opcode opcode);
 bool IsVop1Float64Opcode(Opcode opcode) {
 	return opcode == Opcode::V_CVT_F64_I32 || opcode == Opcode::V_CVT_F32_F64 ||
 	       opcode == Opcode::V_CVT_F64_F32 || opcode == Opcode::V_CVT_F64_U32 ||
-	       opcode == Opcode::V_RCP_F64 || opcode == Opcode::V_RSQ_F64 ||
-	       opcode == Opcode::V_FRACT_F64 || opcode == Opcode::V_TRUNC_F64 ||
-	       opcode == Opcode::V_CEIL_F64 || opcode == Opcode::V_FLOOR_F64;
+	       opcode == Opcode::V_RCP_F64 || opcode == Opcode::V_FRACT_F64 ||
+	       opcode == Opcode::V_TRUNC_F64 || opcode == Opcode::V_CEIL_F64 ||
+	       opcode == Opcode::V_FLOOR_F64;
 }
 
 bool IsVop1FloatSourceOpcode(Opcode opcode) {
@@ -487,7 +485,6 @@ bool IsVop1FloatSourceOpcode(Opcode opcode) {
 		case Opcode::V_CVT_F32_F64:
 		case Opcode::V_CVT_F64_F32:
 		case Opcode::V_RCP_F64:
-		case Opcode::V_RSQ_F64:
 		case Opcode::V_FRACT_F64:
 		case Opcode::V_TRUNC_F64:
 		case Opcode::V_CEIL_F64:
@@ -664,25 +661,6 @@ bool SupportsVop1Clamp(Opcode opcode) {
 	return IsVop1FloatResultOpcode(opcode) || UsesInexactClampControl(opcode);
 }
 
-bool IgnoresVop1SdwaOutputModifiers(Opcode opcode) {
-	switch (opcode) {
-		case Opcode::V_MOV_B32:
-		case Opcode::V_NOT_B32:
-		case Opcode::V_BFREV_B32:
-		case Opcode::V_FFBL_B32:
-		case Opcode::V_FFBH_U32:
-		case Opcode::V_FFBH_I32:
-		case Opcode::V_CVT_I32_F32:
-		case Opcode::V_CVT_U32_F32:
-		case Opcode::V_CVT_RPI_I32_F32:
-		case Opcode::V_CVT_FLR_I32_F32:
-		case Opcode::V_CVT_I16_F16:
-		case Opcode::V_CVT_U16_F16:
-		case Opcode::V_FREXP_EXP_I32_F32: return true;
-		default: return false;
-	}
-}
-
 bool ValidateVop1Sdwa(Instruction& inst, uint32_t opcode, uint32_t modifier) {
 	if (IsVop1Float64Opcode(inst.opcode)) {
 		SetUnsupported(inst, Family::VOP1, opcode, "FP64 instructions do not support SDWA");
@@ -701,9 +679,8 @@ bool ValidateVop1Sdwa(Instruction& inst, uint32_t opcode, uint32_t modifier) {
 		SetUnsupported(inst, Family::VOP1, opcode, "VOP1 SDWA selector is invalid");
 		return false;
 	}
-	if (!IgnoresVop1SdwaOutputModifiers(inst.opcode) &&
-	    ((clamp != 0u && !SupportsVop1Clamp(inst.opcode)) ||
-	     (omod != 0u && !IsVop1FloatResultOpcode(inst.opcode)))) {
+	if ((clamp != 0u && !SupportsVop1Clamp(inst.opcode)) ||
+	    (omod != 0u && !IsVop1FloatResultOpcode(inst.opcode))) {
 		SetUnsupported(inst, Family::VOP1, opcode, "VOP1 SDWA output modifiers are not supported");
 		return false;
 	}
@@ -752,8 +729,8 @@ void DecodeVop1Sdwa(uint32_t pc, std::span<const uint32_t> code, uint32_t word_i
 	inst.dst.sdwa_sel          = dst_sel;
 	inst.dst.sdwa_dst_unused   = dst_u;
 	inst.dst.explicit_sdwa_dst = true;
-	inst.dst.clamp             = SupportsVop1Clamp(inst.opcode) && clamp != 0u;
-	inst.dst.omod              = IsVop1FloatResultOpcode(inst.opcode) ? omod : 0u;
+	inst.dst.clamp             = clamp != 0u;
+	inst.dst.omod              = omod;
 	inst.src_count             = 1;
 	ReadLiteralOperands(code, word_index, inst);
 }
@@ -1151,17 +1128,6 @@ void DecodeVop2Sdwa(uint32_t pc, std::span<const uint32_t> code, uint32_t word_i
 	FinalizeVop2Instruction(code, word_index, inst);
 }
 
-bool SelectsVop2DppLaneOfSrc1(Opcode opcode) {
-	switch (opcode) {
-		case Opcode::V_SUBREV_NC_U32:
-		case Opcode::V_SUBREV_CO_CI_U32:
-		case Opcode::V_LSHLREV_B32:
-		case Opcode::V_LSHRREV_B32:
-		case Opcode::V_ASHRREV_I32: return true;
-		default: return false;
-	}
-}
-
 void DecodeVop2Dpp(uint32_t pc, std::span<const uint32_t> code, uint32_t word_index,
                    uint32_t opcode, uint32_t vdst, uint32_t vsrc1, Instruction& inst) {
 	RequireWords(code, word_index, 2u);
@@ -1172,11 +1138,8 @@ void DecodeVop2Dpp(uint32_t pc, std::span<const uint32_t> code, uint32_t word_in
 	DecodeVectorGpr(vdst, inst.dst);
 	DecodeVectorGpr(vsrc1, inst.src1);
 	DecodeScalarSource(src0 + 256u, pc, inst.src0);
-	auto& selected = SelectsVop2DppLaneOfSrc1(inst.opcode) ? inst.src1 : inst.src0;
-	ApplyDppModifier(selected, modifier, code[word_index] & 0x1ffu);
-	if (!selected.dpp8) {
-		inst.src0.negate   = ((modifier >> 20u) & 0x1u) != 0u;
-		inst.src0.absolute = ((modifier >> 21u) & 0x1u) != 0u;
+	ApplyDppModifier(inst.src0, modifier, code[word_index] & 0x1ffu);
+	if (!inst.src0.dpp8) {
 		inst.src1.negate   = ((modifier >> 22u) & 0x1u) != 0u;
 		inst.src1.absolute = ((modifier >> 23u) & 0x1u) != 0u;
 	}
@@ -1248,21 +1211,8 @@ void DecodeVopcDpp(uint32_t pc, std::span<const uint32_t> code, uint32_t word_in
 	DecodeScalarSource(src0 + 256u, pc, inst.src0);
 	inst.dst.kind = IsVopcCompareExec(inst.opcode) ? OperandKind::ExecLo : OperandKind::VccLo;
 	ApplyDppModifier(inst.src0, modifier, code[word_index] & 0x1ffu);
-	if (!inst.src0.dpp8) {
-		inst.src1.negate   = ((modifier >> 22u) & 0x1u) != 0u;
-		inst.src1.absolute = ((modifier >> 23u) & 0x1u) != 0u;
-	}
-	const bool is_class = inst.opcode == Opcode::V_CMP_CLASS_F32 ||
-	                      inst.opcode == Opcode::V_CMPX_CLASS_F32 ||
-	                      inst.opcode == Opcode::V_CMP_CLASS_F16 ||
-	                      inst.opcode == Opcode::V_CMPX_CLASS_F16;
-	if ((!IsVopcFloatCompareOpcode(inst.opcode) &&
-	     (inst.src0.negate || inst.src0.absolute || inst.src1.negate || inst.src1.absolute)) ||
-	    (is_class && (inst.src1.negate || inst.src1.absolute))) {
-		SetUnsupported(inst, Family::VOPC, opcode,
-		               "VOPC DPP integer source modifiers are not supported");
-		return;
-	}
+	inst.src1.negate   = ((modifier >> 22u) & 0x1u) != 0u;
+	inst.src1.absolute = ((modifier >> 23u) & 0x1u) != 0u;
 	inst.src_count     = 2;
 	ReadLiteralOperands(code, word_index, inst);
 }

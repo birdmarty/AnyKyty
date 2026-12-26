@@ -2,6 +2,7 @@
 
 #include "graphics/shader/recompiler/frontend/decode/OpcodeTable.h"
 
+#include <algorithm>
 #include <bit>
 
 namespace Libs::Graphics::ShaderRecompiler::Decoder {
@@ -332,16 +333,10 @@ ImageAddressComponent ImageAddressComponentLayout(uint32_t flags, ImageDimension
 	}
 	const uint32_t axes =
 	    (flags & ImageSampleFlagDerivative) != 0u ? ImageGradientComponents(dimension) : 0u;
-	const uint32_t index = component - whole_vgprs;
-	uint32_t       half  = index;
-	if ((axes & 1u) != 0u) {
-		if (index >= axes) {
-			++half;
-		}
-		if (index >= axes * 2u) {
-			++half;
-		}
-	}
+	const uint32_t unpaired = axes % 2u * 2u;
+	const uint32_t paired   = axes * 2u - unpaired;
+	const uint32_t index    = component - whole_vgprs;
+	const uint32_t half     = index + std::clamp(index, paired, paired + unpaired) - paired;
 	return {whole_vgprs * 32u + half * 16u, 16u};
 }
 

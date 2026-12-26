@@ -8,7 +8,6 @@ struct Program;
 
 void RemoveIdentities(Program& program);
 void EliminateDeadCode(const BlockList& blocks);
-[[nodiscard]] bool IsLaneLocal(ValueOpcode op);
 uint32_t EliminateMaskedSelects(const BlockList& blocks);
 
 }

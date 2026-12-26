@@ -48,7 +48,6 @@ constexpr FormatInfo kFormatInfo[] = {
 	{BufferFormat::k10_11_11Float, 4, 0, 4, true, false},
 	{BufferFormat::k2_10_10_10UNorm, 4, 0, 4, true, false},
 	{BufferFormat::k10_10_10_2UNorm, 4, 0, 4, true, false},
-	{BufferFormat::k10_10_10_2SNorm, 4, 0, 4, true, false},
 	{BufferFormat::k10_10_10_2UInt, 4, 0, 4, true, true},
 	{BufferFormat::k8_8_8_8UNorm, 4, 0, 4, true, false},
 	{BufferFormat::k8_8_8_8SNorm, 4, 0, 4, true, false},
@@ -160,87 +159,68 @@ constexpr RenderTargetLayoutInfo kRenderTargetLayouts[] = {
      ChannelType::kFloat, ChannelOrderSupport::kStandardOnly},
 };
 
-struct FormatEntry {
-	uint8_t             bytes_per_element                = 0;
-	uint8_t             block_compressed_bytes_per_block = 0;
-	uint8_t             render_target_bytes_per_element  = 0;
-	TextureNumericClass numeric_class                    = TextureNumericClass::Unsupported;
-};
-
-constexpr auto MakeRenderTargetFormatTable() {
-	std::array<std::array<RenderTargetFormatEncoding, 8>, 32> table {};
+const RenderTargetLayoutInfo* FindRenderTargetLayout(ChannelLayout layout) {
 	for (const auto& info: kRenderTargetLayouts) {
-		const auto layout_idx = static_cast<size_t>(info.layout);
-		for (uint32_t raw_type = 0; raw_type < 8u; raw_type++) {
-			const auto type   = static_cast<ChannelType>(raw_type);
-			auto       format = BufferFormat::kInvalid;
-			if (info.extra_format != BufferFormat::kInvalid && type == info.extra_type) {
-				format = info.extra_format;
-			} else if ((info.linear_type_mask & (1u << raw_type)) != 0) {
-				const auto first_type =
-				    std::countr_zero(static_cast<uint32_t>(info.linear_type_mask));
-				format = static_cast<BufferFormat>(static_cast<uint32_t>(info.first_linear_format) +
-				                                   raw_type - first_type);
-			}
-			if (format != BufferFormat::kInvalid) {
-				table[layout_idx][raw_type] = {format, info.components, info.order_support};
-			}
+		if (info.layout == layout) {
+			return &info;
 		}
 	}
-	return table;
+	return nullptr;
 }
 
-constexpr auto kRenderTargetFormatTable = MakeRenderTargetFormatTable();
-
-constexpr auto MakeFormatEntryTable() {
+constexpr auto MakeFormatInfoLookup() {
 	constexpr size_t kMaxFormat = static_cast<size_t>(BufferFormat::kBc7Srgb);
-	std::array<FormatEntry, kMaxFormat + 1> table {};
+	std::array<const FormatInfo*, kMaxFormat + 1> lookup {};
 	for (const auto& info: kFormatInfo) {
-		auto numeric = TextureNumericClass::Unsupported;
-		if (info.sampled_texture) {
-			numeric = info.sint_texture
-			              ? TextureNumericClass::Sint
-			              : (info.uint_texture ? TextureNumericClass::Uint
-			                                   : TextureNumericClass::Float);
-		}
-		table[static_cast<size_t>(info.format)] = {
-		    info.bytes_per_element,
-		    info.block_compressed_bytes_per_block,
-		    info.render_target_bytes_per_element,
-		    numeric,
-		};
+		lookup[static_cast<size_t>(info.format)] = &info;
 	}
-	return table;
+	return lookup;
 }
 
-constexpr auto kFormatEntryTable = MakeFormatEntryTable();
+constexpr auto kFormatInfoLookup = MakeFormatInfoLookup();
+
+const FormatInfo* FindFormatInfo(BufferFormat format) {
+	const auto index = static_cast<size_t>(format);
+	return index < kFormatInfoLookup.size() ? kFormatInfoLookup[index] : nullptr;
+}
 
 }
 
 RenderTargetFormatEncoding ResolveRenderTargetFormat(ChannelLayout layout, ChannelType type) {
-	const auto layout_idx = static_cast<uint32_t>(layout);
-	const auto raw_type   = static_cast<uint32_t>(type);
-	if (layout_idx >= kRenderTargetFormatTable.size() || raw_type >= 8u) {
+	const auto* layout_info = FindRenderTargetLayout(layout);
+	const auto  raw_type    = static_cast<uint32_t>(type);
+	if (layout_info == nullptr || raw_type >= 8u) {
 		return {};
 	}
-	return kRenderTargetFormatTable[layout_idx][raw_type];
+
+	auto format = BufferFormat::kInvalid;
+	if (layout_info->extra_format != BufferFormat::kInvalid && type == layout_info->extra_type) {
+		format = layout_info->extra_format;
+	} else if ((layout_info->linear_type_mask & (1u << raw_type)) != 0) {
+		const auto first_type =
+		    std::countr_zero(static_cast<uint32_t>(layout_info->linear_type_mask));
+		format = static_cast<BufferFormat>(static_cast<uint32_t>(layout_info->first_linear_format) +
+		                                   raw_type - first_type);
+	}
+	if (format == BufferFormat::kInvalid) {
+		return {};
+	}
+	return {format, layout_info->components, layout_info->order_support};
 }
 
 uint32_t NumBytesPerElement(BufferFormat format) {
-	const auto index = static_cast<size_t>(format);
-	return index < kFormatEntryTable.size() ? kFormatEntryTable[index].bytes_per_element : 0;
+	const auto* info = FindFormatInfo(format);
+	return info != nullptr ? info->bytes_per_element : 0;
 }
 
 uint32_t BlockCompressedBytesPerBlock(BufferFormat format) {
-	const auto index = static_cast<size_t>(format);
-	return index < kFormatEntryTable.size() ? kFormatEntryTable[index].block_compressed_bytes_per_block
-	                                        : 0;
+	const auto* info = FindFormatInfo(format);
+	return info != nullptr ? info->block_compressed_bytes_per_block : 0;
 }
 
 uint32_t RenderTargetBytesPerElement(BufferFormat format) {
-	const auto index = static_cast<size_t>(format);
-	return index < kFormatEntryTable.size() ? kFormatEntryTable[index].render_target_bytes_per_element
-	                                        : 0;
+	const auto* info = FindFormatInfo(format);
+	return info != nullptr ? info->render_target_bytes_per_element : 0;
 }
 
 bool IsFmaskTextureFormat(BufferFormat format) {
@@ -262,9 +242,14 @@ bool IsSrgbFormat(BufferFormat format) {
 }
 
 TextureNumericClass SampledTextureNumericClass(BufferFormat format) {
-	const auto index = static_cast<size_t>(format);
-	return index < kFormatEntryTable.size() ? kFormatEntryTable[index].numeric_class
-	                                        : TextureNumericClass::Unsupported;
+	const auto* info = FindFormatInfo(format);
+	if (info == nullptr || !info->sampled_texture) {
+		return TextureNumericClass::Unsupported;
+	}
+	if (info->sint_texture) {
+		return TextureNumericClass::Sint;
+	}
+	return info->uint_texture ? TextureNumericClass::Uint : TextureNumericClass::Float;
 }
 
 BufferFormat RemapTextureFormat(BufferFormat format) {

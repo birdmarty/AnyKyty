@@ -339,36 +339,10 @@ void TableGraphicsModuleRoundTrips() {
         table.eval_ops.push_back({.opcode = TablePlan::EvalOp::Opcode::BitwiseOr32,
                                   .a      = {TablePlan::Operand::Kind::Eval, 0},
                                   .b      = {TablePlan::Operand::Kind::Immediate, 0x1000u}});
-        table.eval_ops.push_back({.opcode = TablePlan::EvalOp::Opcode::ShiftLeftLogical32,
-                                  .a      = {TablePlan::Operand::Kind::UserData, 6},
-                                  .b      = {TablePlan::Operand::Kind::Immediate, 4u}});
-        table.eval_ops.push_back({.opcode    = TablePlan::EvalOp::Opcode::ReadConstBuffer,
-                                  .a         = {TablePlan::Operand::Kind::UserData, 7},
-                                  .b         = {TablePlan::Operand::Kind::UserData, 8},
-                                  .c         = {TablePlan::Operand::Kind::UserData, 9},
-                                  .d         = {TablePlan::Operand::Kind::Eval, 2},
-                                  .immediate = 4,
-                                  .bounded   = true});
         table.buffers.push_back({{{TablePlan::Operand::Kind::Eval, 1},
                                   {TablePlan::Operand::Kind::Immediate, 0u},
                                   {TablePlan::Operand::Kind::Immediate, 4u},
                                   {TablePlan::Operand::Kind::Immediate, 0u}}});
-        table.heap_images.push_back({.image_index        = 1u,
-                                     .table_word_count   = 4u,
-                                     .table_words        = {{{TablePlan::Operand::Kind::UserData, 10},
-                                                             {TablePlan::Operand::Kind::UserData, 11},
-                                                             {TablePlan::Operand::Kind::UserData, 12},
-                                                             {TablePlan::Operand::Kind::UserData, 13}}},
-                                     .table_offset       = 32u,
-                                     .table_immediate    = 4u,
-                                     .table_stride       = 8u,
-                                     .table_record_bytes = 8u,
-                                     .table_mask         = 0xffu,
-                                     .table_maximum      = 63u,
-                                     .has_table_maximum  = true,
-                                     .table_scalar       = true,
-                                     .table_array        = false,
-                                     .byte_keys          = true});
         table.cpu.push_back(1);
         table.gpu.push_back(1);
         module.specialization.samplers.emplace_back().indirect_root = 2;

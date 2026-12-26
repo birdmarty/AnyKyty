@@ -255,8 +255,7 @@ IR::Value ActiveAddress(IR::Block& block, IR::Block::iterator before, IR::Value 
 	}
 	const auto opcode = source->GetOpcode();
 	if (opcode != ValueOpcode::IAdd32 && opcode != ValueOpcode::ISub32 &&
-	    opcode != ValueOpcode::IMul32 && opcode != ValueOpcode::ShiftLeftLogical32 &&
-	    opcode != ValueOpcode::ShiftRightLogical32 && opcode != ValueOpcode::BitFieldUExtract)
+	    opcode != ValueOpcode::IMul32 && opcode != ValueOpcode::BitFieldUExtract)
 		return value;
 	std::array<Value, 3> args;
 	bool                 changed = false;
@@ -702,9 +701,7 @@ bool QuadHelperValueOnly(IR::ValueOpcode opcode) {
 		case LogicalNot:
 		case IAdd32:
 		case ISub32:
-		case IMul32:
-		case ShiftLeftLogical32:
-		case ShiftRightLogical32: return true;
+		case IMul32: return true;
 		default: return false;
 	}
 }
@@ -1284,12 +1281,10 @@ bool LowerTessellationMemory(IR::Program& program, const CompileOptions& options
 				}
 			}
 #endif
-			const bool shared = SharedAccessOf(it->GetOpcode()) != SharedAccess::None;
-			if (!shared && TessellationBufferBase(*it) == nullptr) continue;
-			const size_t                     address = shared ? 0u : 2u;
+			if (TessellationBufferBase(*it) == nullptr) continue;
 			std::unordered_map<Inst*, Value> resolved;
-			it->SetArg(address, ActiveAddress(*block, it, it->Arg(address),
-			                                  it->Arg(it->NumArgs() - 1u), resolved));
+			it->SetArg(
+			    2, ActiveAddress(*block, it, it->Arg(2), it->Arg(it->NumArgs() - 1u), resolved));
 		}
 	}
 	ConstantPropagationPass(program.blocks, program.wave_size);

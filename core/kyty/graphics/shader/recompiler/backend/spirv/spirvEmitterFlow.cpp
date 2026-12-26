@@ -40,23 +40,6 @@ bool UserDataDwordIndex(const EmitterState& state, IR::ScalarReg reg, uint32_t& 
 	return true;
 }
 
-uint32_t EmitInterpolatedBarycentrics(EmitterState& state, uint32_t variable, bool at_sample) {
-	const auto coordinates = state.builder.AllocateId();
-	state.builder.RequireCapability(spv::CapabilityInterpolationFunction);
-	if (at_sample) {
-		const auto sample_id = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpLoad, TypeI32(state), sample_id,
-		                          InputVariableForKind(state, IR::StageInputKind::SampleId));
-		state.builder.AddFunction(spv::OpExtInst, TypeF32Vector(state, 3), coordinates,
-		                          GlslStd450(state), GLSLstd450InterpolateAtSample, variable,
-		                          sample_id);
-	} else {
-		state.builder.AddFunction(spv::OpExtInst, TypeF32Vector(state, 3), coordinates,
-		                          GlslStd450(state), GLSLstd450InterpolateAtCentroid, variable);
-	}
-	return coordinates;
-}
-
 uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t component) {
 	if (kind == IR::StageInputKind::PackedAncillary) {
 		const auto primitive = EmitPushDataLoad(state, ConstantU32(state, IR::PushData::AncillaryDrawDword));
@@ -75,9 +58,6 @@ uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t c
 	if (state.lane_count == 2 && (kind == IR::StageInputKind::LocalInvocationId ||
 	                              kind == IR::StageInputKind::GlobalInvocationId)) {
 		const auto* cs      = ShaderWorkgroupInput(state.program.stage, state.input_info);
-		if (cs == nullptr) {
-			return ConstantU32(state, 0);
-		}
 		uint32_t    divisor = 1;
 		for (uint32_t axis = 0; axis < component; axis++) {
 			divisor *= std::max(cs->threads_num[axis], 1u);
@@ -140,9 +120,18 @@ uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t c
 		const auto value   = state.builder.AllocateId();
 		const auto bits    = state.builder.AllocateId();
 		if (centroid || sample) {
-			auto& coordinates = sample ? state.sample_barycentrics : state.centroid_barycentrics;
-			if (coordinates == 0) {
-				coordinates = EmitInterpolatedBarycentrics(state, variable, sample);
+			const auto coordinates = state.builder.AllocateId();
+			state.builder.RequireCapability(spv::CapabilityInterpolationFunction);
+			if (sample) {
+				const auto sample_id = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpLoad, TypeI32(state), sample_id,
+				                          InputVariableForKind(state, IR::StageInputKind::SampleId));
+				state.builder.AddFunction(spv::OpExtInst, TypeF32Vector(state, 3), coordinates,
+				                          GlslStd450(state), GLSLstd450InterpolateAtSample,
+				                          variable, sample_id);
+			} else {
+				state.builder.AddFunction(spv::OpExtInst, TypeF32Vector(state, 3), coordinates,
+				                          GlslStd450(state), GLSLstd450InterpolateAtCentroid, variable);
 			}
 			state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), value,
 			                          coordinates, component + 1u);
@@ -274,18 +263,24 @@ uint32_t EmitPixelAttribute(EmitterState& state, const InputBinding& input, uint
 	                                  ? IR::StageInputKind::BaryCoordNoPerspective
 	                                  : IR::StageInputKind::BaryCoordSmooth;
 	const auto barycentric      = InputVariableForKind(state, barycentric_kind);
-	const auto base             = select(LoadVertexParameter(state, input, 0, chan));
-	auto       sum              = base;
-	for (uint32_t vertex = 1; vertex < 3u; vertex++) {
+	uint32_t   sum              = 0;
+	for (uint32_t vertex = 0; vertex < 3u; vertex++) {
 		const auto pointer = state.builder.AllocateId();
 		const auto weight  = state.builder.AllocateId();
+		const auto product = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpAccessChain,
 		                          TypePointer(state, spv::StorageClassInput, TypeF32(state)),
 		                          pointer, barycentric, ConstantU32(state, vertex));
 		state.builder.AddFunction(spv::OpLoad, TypeF32(state), weight, pointer);
-		const auto delta = Binary(state, spv::OpFSub, TypeF32(state),
-		                          select(LoadVertexParameter(state, input, vertex, chan)), base);
-		sum = EmitGlsl<GLSLstd450Fma, IR::Type::F32>(state, delta, weight, sum);
+		state.builder.AddFunction(spv::OpFMul, TypeF32(state), product,
+		                          select(LoadVertexParameter(state, input, vertex, chan)), weight);
+		if (vertex == 0u) {
+			sum = product;
+		} else {
+			const auto next = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpFAdd, TypeF32(state), next, sum, product);
+			sum = next;
+		}
 	}
 	return sum;
 }
@@ -308,9 +303,6 @@ uint32_t EmitInterpolationParameter(ValueEmitContext& ctx, uint32_t attr, uint32
                                     uint32_t mode) {
 	auto&       state = ctx.state;
 	const auto* input = InputBindingForParameter(state, attr);
-	if (input == nullptr || input->variable_id == 0) {
-		return ConstantU32(state, 0);
-	}
 	if (!input->per_vertex) {
 		return EmitAttribute(ctx.state, attr, chan);
 	}
@@ -346,12 +338,10 @@ uint32_t ExportRawComponent(ValueEmitContext& ctx, uint32_t vector, uint32_t com
 uint32_t ExportVector(ValueEmitContext& ctx, uint32_t data, const IR::ExportInfo& exp,
                       uint32_t vector_type) {
 	auto&      state          = ctx.state;
-	const bool     integer_output = vector_type != TypeF32Vector(state, 4);
-	const uint32_t output_mode    = MrtOutputMode(state, exp);
-	const bool     export_32_ar   = !exp.compr && output_mode == 3u;
+	const bool integer_output = vector_type != TypeF32Vector(state, 4);
 	if (exp.compr && !integer_output) {
 		auto unpack = GLSLstd450UnpackHalf2x16;
-		switch (output_mode) {
+		switch (MrtOutputMode(state, exp)) {
 			case 5: unpack = GLSLstd450UnpackUnorm2x16; break;
 			case 6: unpack = GLSLstd450UnpackSnorm2x16; break;
 			default: break;
@@ -381,7 +371,7 @@ uint32_t ExportVector(ValueEmitContext& ctx, uint32_t data, const IR::ExportInfo
 		                          f32[0], f32[1], f32[2], f32[3]);
 		return vector;
 	}
-	if (exp.compr || exp.en != 0xfu || export_32_ar) {
+	if (exp.compr || exp.en != 0xfu) {
 		uint32_t raw[4] = {
 		    ConstantU32(state, 0),
 		    ConstantU32(state, 0),
@@ -406,15 +396,6 @@ uint32_t ExportVector(ValueEmitContext& ctx, uint32_t data, const IR::ExportInfo
 					                          ConstantU32(state, lane * 16u),
 					                          ConstantU32(state, 16));
 				}
-			}
-		} else if (export_32_ar) {
-			if ((exp.en & 1u) != 0u) {
-				raw[0] = ExportRawComponent(ctx, data, 0u);
-			}
-			if ((exp.en & 2u) != 0u) {
-				raw[3] = ExportRawComponent(ctx, data, 1u);
-			} else if ((exp.en & 8u) != 0u) {
-				raw[3] = ExportRawComponent(ctx, data, 3u);
 			}
 		} else {
 			for (uint32_t component = 0; component < 4u; component++) {
@@ -823,9 +804,6 @@ void EmitBarrier(EmitterState& state) {
 	                                    : spv::MemorySemanticsAcquireReleaseMask | memory;
 	state.builder.AddFunction(spv::OpControlBarrier, ConstantU32(state, spv::ScopeWorkgroup),
 	                          ConstantU32(state, memory_scope), ConstantU32(state, semantics));
-	if (!tessellation && state.lds_storage_class == spv::StorageClassWorkgroup) {
-		state.lds_sync_state = EmitterState::LdsSyncState::Clean;
-	}
 }
 
 uint32_t EmitLaneId(EmitterState& state) {
@@ -881,65 +859,13 @@ uint32_t EmitGetBuiltin(ValueEmitContext& ctx, IR::Value kind, IR::Value index) 
 	return EmitBuiltinU32(ctx.state, static_cast<IR::StageInputKind>(kind.U32()), index.U32());
 }
 
-void EmitDispatchThreadExtents(EmitterState& state) {
-	state.dispatch_thread_extents = {};
-	if (state.program.stage != ShaderType::Compute || !state.program.info.uses_dispatch_threads ||
-	    state.program.bindings.dispatch_thread_dword == IR::PushData::NoStart) {
-		return;
-	}
-	const auto start    = state.program.bindings.dispatch_thread_dword;
-	const auto u32      = TypeU32(state);
-	const auto v3       = TypeU32Vector(state, 3);
-	const auto marker   = EmitShaderDataDwordLoad(state, start);
-	const auto indirect = Binary(state, spv::OpIEqual, TypeBool(state), marker,
-	                             ConstantU32(state, IR::DispatchExtentAddressMarker));
-	const auto extents  = EmitValueIfElse(
-	    state, indirect, v3,
-	    [&] {
-		    const auto base = PackU64(
-		        state, EmitShaderDataDwordLoad(state, start + IR::DispatchExtentAddressDword),
-		        EmitShaderDataDwordLoad(state, start + IR::DispatchExtentAddressDword + 1u));
-		    std::array<uint32_t, 3> loaded {};
-		    for (uint32_t axis = 0; axis < 3u; ++axis) {
-			    const auto address = axis == 0u ? base
-			                                    : Binary(state, spv::OpIAdd, TypeU64(state), base,
-			                                             ConstantU64(state, axis * 4u));
-			    loaded[axis] = state.builder.AllocateId();
-			    state.builder.AddFunction(
-			        spv::OpLoad, u32, loaded[axis],
-			        Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), address),
-			        spv::MemoryAccessAlignedMask, 4u);
-		    }
-		    const auto result = state.builder.AllocateId();
-		    state.builder.AddFunction(spv::OpCompositeConstruct, v3, result, loaded[0], loaded[1],
-		                              loaded[2]);
-		    return result;
-	    },
-	    [&] {
-		    const auto x      = Unary(state, spv::OpNot, u32, marker);
-		    const auto y      = Unary(state, spv::OpNot, u32, EmitShaderDataDwordLoad(state, start + 1u));
-		    const auto z      = Unary(state, spv::OpNot, u32, EmitShaderDataDwordLoad(state, start + 2u));
-		    const auto result = state.builder.AllocateId();
-		    state.builder.AddFunction(spv::OpCompositeConstruct, v3, result, x, y, z);
-		    return result;
-	    });
-	for (uint32_t axis = 0; axis < 3u; ++axis) {
-		state.dispatch_thread_extents[axis] = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpCompositeExtract, u32, state.dispatch_thread_extents[axis],
-		                          extents, axis);
-	}
-}
-
 uint32_t EmitGetDispatchThreadExtent(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state = ctx.state;
 	const auto start = state.program.bindings.dispatch_thread_dword;
 	if (start == IR::PushData::NoStart || !inst.Arg(0).IsImmediate() || inst.Arg(0).U32() >= 3u) {
 		ctx.Fail(inst, "invalid dispatch thread extent");
 	}
-	const auto axis = inst.Arg(0).U32();
-	if (state.dispatch_thread_extents[axis] != 0u) {
-		return state.dispatch_thread_extents[axis];
-	}
+	const auto axis     = inst.Arg(0).U32();
 	const auto u32      = TypeU32(state);
 	const auto marker   = EmitShaderDataDwordLoad(state, start);
 	const auto word     = axis == 0u ? marker : EmitShaderDataDwordLoad(state, start + axis);
@@ -1190,12 +1116,8 @@ uint32_t EmitGetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 }
 
 uint32_t EmitGetAttributeF16(ValueEmitContext& ctx, const IR::Inst& inst) {
-	const auto attr  = inst.Arg(0).U32();
-	const auto* input = InputBindingForParameter(ctx.state, attr);
-	if (input == nullptr || input->variable_id == 0) {
-		return ConstantF32(ctx.state, 0);
-	}
-	return EmitPixelAttribute(ctx.state, *input, attr,
+	const auto attr = inst.Arg(0).U32();
+	return EmitPixelAttribute(ctx.state, *InputBindingForParameter(ctx.state, attr), attr,
 	                          inst.Arg(1).U32(), inst.Arg(2).U32());
 }
 
