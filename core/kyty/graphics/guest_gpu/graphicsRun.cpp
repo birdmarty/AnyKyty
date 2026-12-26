@@ -414,7 +414,7 @@ uint64_t GuestGpu::BaseOrderedSequence() const noexcept {
 	    g_current_execution != nullptr
 	        ? m_queue_ordered[m_current_queue]
 	        : *std::max_element(m_queue_ordered.begin(), m_queue_ordered.end()));
-	return std::min(needed, m_emitted);
+	return std::min(needed, m_emitted.load(std::memory_order_acquire));
 }
 
 uint64_t GuestGpu::OrderedSequence(uint64_t begin, uint64_t end) {
