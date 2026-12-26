@@ -906,16 +906,6 @@ add_test(NAME kyty_shim_plan_scratch_slots COMMAND kyty_shim_plan_scratch_slots_
 set_tests_properties(kyty_shim_plan_scratch_slots PROPERTIES TIMEOUT 20
         PASS_REGULAR_EXPRESSION "kyty_shim_plan_scratch_slots: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 
-if(NOT ANYPS5_KYTY_DLL)
-    target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ScoutVSharpPredict.cpp)
-    add_test_executable(kyty_shim_scout_vsharp_predict_tests ${CMAKE_CURRENT_SOURCE_DIR}/ScoutVSharpPredictMain.cpp)
-    configure_host_test_executable(kyty_shim_scout_vsharp_predict_tests)
-    target_link_libraries(kyty_shim_scout_vsharp_predict_tests PRIVATE libSceAgcDriver libkernel libc)
-    add_test(NAME kyty_shim_scout_vsharp_predict COMMAND kyty_shim_scout_vsharp_predict_tests)
-    set_tests_properties(kyty_shim_scout_vsharp_predict PROPERTIES TIMEOUT 20
-            PASS_REGULAR_EXPRESSION "kyty_shim_scout_vsharp_predict: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
-endif()
-
 add_test_executable(kyty_shim_table_generic_specialization_unit_tests ${CMAKE_CURRENT_SOURCE_DIR}/TableGenericSpecializationUnit.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
 target_include_directories(kyty_shim_table_generic_specialization_unit_tests PRIVATE ${LIBS_INCLUDE_DIR})
 configure_host_test_executable(kyty_shim_table_generic_specialization_unit_tests)

@@ -2231,13 +2231,15 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 		} else if (count_instruction && wait) {
 			Common::FrameProfile::Count(writer ? Counter::CpWaitUnknownValue : Counter::CpWaitNoWriter);
 		}
-		if (!wait && !WaitForLabelOnCpu()) return std::nullopt;
-		const auto required = m_pipeline != nullptr ? m_pipeline->m_untracked_guest_write : 0;
+		const bool valid_range = GuestRange {address, bytes}.Valid();
+		const auto ordered_seq =
+		    (m_pipeline != nullptr && valid_range) ? m_pipeline->OrderedSequence(address, address + bytes) : uint64_t {0};
+		const auto required =
+		    m_pipeline != nullptr ? std::max(m_pipeline->m_untracked_guest_write, ordered_seq) : uint64_t {0};
 		const bool ready = m_pipeline != nullptr && m_pipeline->m_executed.Load() >= required;
 		const bool range_gpu_clean = is_range_gpu_clean();
-		if (!writer && m_pipeline &&
-		    (wait || (m_label_dependency_tick == 0 && m_label_write_sequence == 0)) &&
-		    GuestRange {address, bytes}.Valid() && !GetScheduler().HasPendingGuestOperations(address, bytes) &&
+		if (!writer && m_pipeline && valid_range &&
+		    !GetScheduler().HasPendingGuestOperations(address, bytes) &&
 		    !m_renderer.GetTextureCache().IsRegionGpuModified(address, bytes) &&
 		    range_gpu_clean) {
 			if (const auto* backing = LibKernel::Memory::FindBackingPointer(address, bytes)) {
@@ -2259,6 +2261,7 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 				}
 			}
 		}
+		if (!wait && !WaitForLabelOnCpu()) return std::nullopt;
 		probe = std::make_shared<Pm4Execution::WaitProbe>();
 		probe->condition = condition;
 		probe->dependency_tick = m_label_dependency_tick;
@@ -4055,7 +4058,6 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 				if (!WaitForLabelOnCpu()) return;
 				break;
 			case Pm4::IT_MEM_SEMAPHORE:
-			case Pm4::IT_SET_PREDICATION:
 			case Pm4::IT_CP_DMA:
 			case Pm4::IT_GET_LOD_STATS:
 				if (!WaitForLabelOnCpu()) return;
@@ -4159,6 +4161,7 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 			return;
 		case 0x01: {
 			EXIT_NOT_IMPLEMENTED(address == nullptr);
+			if (!WaitForLabelOnCpu()) return;
 			constexpr uint64_t      ready_bit = 1ull << 63u;
 			std::array<uint64_t, 32> results {};
 			ReadDecisionMemory(address, results.data(), sizeof(results));

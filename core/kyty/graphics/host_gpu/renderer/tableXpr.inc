@@ -352,7 +352,8 @@ struct RenderExecutor::TableXpr {
 	std::array<HeldBuffer, 8192> indices;
 	struct alignas(64) ResolvedBuffer {
 		std::array<uint32_t, 4> words {};
-		uint32_t                dwords = 0, special = 0;
+		uint32_t                dwords = 0;
+		uint16_t                start_gen = 0, map_gen = 0;
 		vk::DeviceAddress       device = 0;
 		uint64_t                global_cpu_epoch = 0, size = 0, cpu_epoch = 0, registration = 0;
 		[[nodiscard]] uint64_t Address() const noexcept {
@@ -369,7 +370,7 @@ struct RenderExecutor::TableXpr {
 	};
 	static constexpr size_t           RingCopies = 4096;
 	std::unique_ptr<RingCopy[]>       ring_copies = std::make_unique<RingCopy[]>(RingCopies);
-	uint32_t                          special_generation = 1;
+	uint16_t                          start_generation = 1, map_generation = 1;
 	static constexpr size_t                           NoImageStartEntries = 1024;
 	std::array<std::pair<uint64_t, uint64_t>, NoImageStartEntries> no_image_start {};
 	uint64_t                          resolved_start = UINT64_MAX, resolved_mapping = UINT64_MAX;
@@ -377,8 +378,7 @@ struct RenderExecutor::TableXpr {
 	const TablePair*                                                                gathered = nullptr;
 	struct WrittenRange {
 		std::array<uint32_t, 4> words {};
-		uint32_t                special = 0;
-		bool                    image_checked = false;
+		uint16_t                start_gen = 0, map_gen = 0;
 		uint64_t                address = 0, size = 0;
 	};
 	static constexpr size_t                WrittenEntries = 1024;
@@ -1630,10 +1630,21 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 		known = {address, start_epoch};
 		return false;
 	};
-	if (table.resolved_start != start_epoch || table.resolved_mapping != table.mapping_epoch) {
-		table.resolved_start   = start_epoch;
+	if (table.resolved_start != start_epoch) {
+		table.resolved_start = start_epoch;
+		if (++table.start_generation == 0) {
+			table.start_generation = 1;
+			std::fill_n(table.resolved.get(), TableXpr::ResolvedEntries, TableXpr::ResolvedBuffer {});
+			table.written.fill({});
+		}
+	}
+	if (table.resolved_mapping != table.mapping_epoch) {
 		table.resolved_mapping = table.mapping_epoch;
-		++table.special_generation;
+		if (++table.map_generation == 0) {
+			table.map_generation = 1;
+			std::fill_n(table.resolved.get(), TableXpr::ResolvedEntries, TableXpr::ResolvedBuffer {});
+			table.written.fill({});
+		}
 	}
 	std::array<std::pair<uint64_t, uint64_t>, 4> region_epochs;
 	region_epochs.fill({UINT64_MAX, 0});
@@ -1805,17 +1816,17 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 					*write_stages |= st == 0 ? vk::PipelineStageFlagBits::eVertexShader
 					                         : vk::PipelineStageFlagBits::eFragmentShader;
 				auto& proof = table.written[XXH3_64bits(words4.data(), sizeof(words4)) & (TableXpr::WrittenEntries - 1)];
-				if (proof.special != table.special_generation || proof.words != words4) {
+				if (proof.words != words4 || proof.map_gen != table.map_generation) {
 					const auto [clamped_address, clamped_size] = range_of(words4);
-					proof = {.words = words4, .special = table.special_generation, .address = clamped_address, .size = clamped_size};
+					proof = {.words = words4, .start_gen = 0, .map_gen = table.map_generation, .address = clamped_address, .size = clamped_size};
 				}
 				const auto address = proof.address, size = proof.size;
 				vk::DeviceAddress device = null_device;
 				if (size != 0) {
 					if (address % 4 != 0) return Spec::Refuse("blocks: written unaligned"), false;
-					if (formatted && !proof.image_checked) {
+					if (formatted && proof.start_gen != table.start_generation) {
 						if (image_starts(address)) return Spec::Refuse("blocks: written image start"), false;
-						proof.image_checked = true;
+						proof.start_gen = table.start_generation;
 					}
 					const auto [owner, offset] = buffer_cache.ObtainRange(address, size, true, formatted);
 					registration = buffer_cache.RegistrationEpoch();
@@ -1836,11 +1847,12 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				continue;
 			}
 			auto& held = *entries[i].second;
-			bool  current = held.words == words4 && (held.special == 0 || held.special == table.special_generation);
+			bool  current = held.words == words4 && (held.map_gen == 0 || held.map_gen == table.map_generation);
 			const bool     same_words   = current;
 			const uint64_t prev_address = held.Address();
 			const uint64_t prev_size    = held.size;
-			const uint32_t prev_special = held.special;
+			const uint16_t prev_map_gen = held.map_gen;
+			const uint16_t prev_start_gen = held.start_gen;
 			if (current && (held.registration & TableXpr::RingCopyMark) != 0) {
 				if (Role() == 0 && spec == nullptr &&
 				    held.registration == (TableXpr::RingCopyMark | table.ring_epoch) &&
@@ -1848,6 +1860,10 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 				      (held.global_cpu_epoch == cur_global_cpu ||
 				       region_still_clean(held.Address(), held.size, held.global_cpu_epoch))) ||
 				     mirror_cpu_epoch(held.Address(), held.size) == held.cpu_epoch)) {
+					if (formatted && held.size != 0 && held.start_gen != table.start_generation) {
+						if (image_starts(held.Address())) return Spec::Refuse("blocks: read image start"), false;
+						held.start_gen = table.start_generation;
+					}
 					if (held.cpu_epoch != 0) held.global_cpu_epoch = cur_global_cpu;
 					LiveCounters::Add(LiveCounters::TableRingShared);
 					LiveCounters::Add(LiveCounters::TableRingSharedBytes, held.size);
@@ -1904,18 +1920,24 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 					}
 				}
 			}
+			if (current && formatted && held.size != 0 && held.start_gen != table.start_generation) {
+				if (image_starts(held.Address())) return Spec::Refuse("blocks: read image start"), false;
+				held.start_gen = table.start_generation;
+			}
 			if (!current) {
 				LiveCensus::Scope resolve(LiveCensus::DrawPhase, 0x7ab1e, 5);
 				held = {};
 				TableXpr::ResolvedBuffer fresh {.words = words4, .device = null_device};
 				const auto [address, size] = same_words ? std::pair<uint64_t, uint64_t> {prev_address, prev_size} : range_of(words4);
 				if (same_words) {
-					if (prev_special == table.special_generation || formatted) fresh.special = table.special_generation;
-				} else if (formatted || size < requested_of(words4)) {
-					fresh.special = table.special_generation;
+					fresh.map_gen   = prev_map_gen == table.map_generation ? table.map_generation : uint16_t {0};
+					fresh.start_gen = (formatted && size != 0) ? table.start_generation : uint16_t {0};
+				} else {
+					fresh.map_gen   = size < requested_of(words4) ? table.map_generation : uint16_t {0};
+					fresh.start_gen = (formatted && size != 0) ? table.start_generation : uint16_t {0};
 				}
 				if (size != 0) {
-					if (address % 4 != 0 || (formatted && !(same_words && prev_special == table.special_generation) && image_starts(address)))
+					if (address % 4 != 0 || (formatted && !(same_words && prev_start_gen == table.start_generation) && image_starts(address)))
 						return Spec::Refuse(address % 4 != 0 ? "blocks: read unaligned" : "blocks: read image start"), false;
 					if (auto* const pass_synced_owner =
 					        pass_sync_read
@@ -1975,7 +1997,8 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 							if (device != 0 && shared != nullptr && cpu != 0)
 								held = {.words            = words4,
 								        .dwords           = static_cast<uint32_t>(size / 4),
-								        .special          = fresh.special,
+								        .start_gen        = fresh.start_gen,
+								        .map_gen          = fresh.map_gen,
 								        .device           = device,
 								        .global_cpu_epoch = cur_global_cpu,
 								        .size             = size,
@@ -3637,6 +3660,10 @@ bool RenderExecutor::TableLikely(const HW::Shader& shaders) const noexcept {
 	       m_table_mixed_until[slot].load(std::memory_order_relaxed) >= TableConfidenceThreshold;
 }
 
+bool TablePlainTrianglePrimitive(Prospero::PrimitiveType type) noexcept {
+	return type == Prospero::PrimitiveType::kTriList || type == Prospero::PrimitiveType::kTriStrip;
+}
+
 bool RenderExecutor::TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint32_t count, uint32_t stride,
                                  uint64_t index_base, uint64_t index_bytes, vk::IndexType index_type,
                                  const DrawIndexArgs* direct, bool clean, const ShaderIndirectOffsets& offsets,
@@ -3772,7 +3799,7 @@ bool RenderExecutor::TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint
 			depth_control_refused =
 			    rc.copy_depth_to_color || rc.depth_clear_enable || rc.stencil_clear_enable || depth_stencil_copy;
 		}
-		if (ucfg.GetPrimType() == Prospero::PrimitiveType::kTriList && !ctx.HasObjectPrimitiveIdOutput() &&
+		if (TablePlainTrianglePrimitive(ucfg.GetPrimType()) && !ctx.HasObjectPrimitiveIdOutput() &&
 		    ctx.GetColorControl().mode <= 1u && (ucfg.GetPrimitiveResetControl() & 0x1u) == 0 &&
 		    !depth_control_refused) {
 			m_native_xpr->state_key = NativeXprStateKeyOf(buffer, &m_state_key_cache, m_context_id, m_user_config_id);
@@ -3785,7 +3812,7 @@ bool RenderExecutor::TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint
 			}
 		} else {
 			Spec::Refuse("xpr: not a plain triangle list");
-			Spec::Refuse(ucfg.GetPrimType() != Prospero::PrimitiveType::kTriList ? "xpr: plain list (primitive type)"
+			Spec::Refuse(!TablePlainTrianglePrimitive(ucfg.GetPrimType()) ? "xpr: plain list (primitive type)"
 			             : ctx.HasObjectPrimitiveIdOutput()                     ? "xpr: plain list (primitive id)"
 			             : ctx.GetColorControl().mode > 1u                      ? "xpr: plain list (color control mode)"
 			             : depth_control_refused                                ? "xpr: plain list (depth control)"
