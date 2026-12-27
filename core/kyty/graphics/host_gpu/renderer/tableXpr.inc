@@ -184,6 +184,9 @@ struct RenderExecutor::TableImageSet {
 	uint64_t                  validated_cpu_epoch = 0;
 	uint64_t                  validated_backing_epoch = 0;
 	bool                  refused = false;
+	bool                  spec_refused = false;
+	std::array<std::vector<ShaderRecompiler::IR::ResourceSpecialization::Image>, 2>   spec_images;
+	std::array<std::vector<ShaderRecompiler::IR::ResourceSpecialization::Sampler>, 2> spec_samplers;
 	static constexpr uint64_t RetryFrames = 300;
 	std::shared_ptr<const std::atomic<bool>> retry_wait;
 	const ShaderRecompiler::IR::CompiledShaderInfo* program  = nullptr;
@@ -289,6 +292,10 @@ struct RenderExecutor::TablePair {
 	}
 	std::array<uint32_t, 2> portable {};
 	bool                    respecialize = false;
+	TableSpecTracker        spec_tracker {};
+	std::array<std::vector<ShaderRecompiler::IR::ResourceSpecialization::Image>, 2>   override_images;
+	std::array<std::vector<ShaderRecompiler::IR::ResourceSpecialization::Sampler>, 2> override_samplers;
+	std::array<std::vector<ShaderRecompiler::IR::ResourceSpecialization::Buffer>, 2>  override_buffers;
 	std::shared_ptr<const std::atomic<bool>> waiting;
 	TablePair* next = nullptr;
 	uint64_t used_frame = 0;
@@ -474,6 +481,31 @@ static uint64_t TableScoutHash(const Pair& pair) {
 	return XXH3_64bits(key.data(), sizeof(key));
 }
 
+void TableApplyBufferOverride(
+    std::vector<ShaderRecompiler::IR::ResourceSpecialization::Buffer>&       dst,
+    const std::vector<ShaderRecompiler::IR::ResourceSpecialization::Buffer>& override_buffers,
+    uint32_t                                                                 portable_mask) {
+	if (override_buffers.empty() || override_buffers.size() != dst.size()) return;
+	dst = override_buffers;
+	for (size_t i = 0; i < dst.size() && i < 32u; ++i) {
+		if (((portable_mask >> i) & 1u) == 0u) continue;
+		dst[i].descriptor_format  = Prospero::BufferFormat::kInvalid;
+		dst[i].descriptor_swizzle = DstSel(4, 5, 6, 7);
+	}
+}
+
+void TableApplyImageSamplerOverride(
+    ShaderRecompiler::IR::ResourceSpecialization&                                  dst,
+    const std::vector<ShaderRecompiler::IR::ResourceSpecialization::Image>&        override_images,
+    const std::vector<ShaderRecompiler::IR::ResourceSpecialization::Sampler>&      override_samplers) {
+	if (!override_images.empty() && override_images.size() == dst.images.size()) {
+		dst.images = override_images;
+	}
+	if (!override_samplers.empty() && override_samplers.size() == dst.samplers.size()) {
+		dst.samplers = override_samplers;
+	}
+}
+
 void RenderExecutor::TableReset(TablePair& pair) {
 	if (pair.scout_version != 0) Scout::Retire(TableScoutHash(pair), pair.scout_version);
 	auto& table = *m_table_xpr;
@@ -499,7 +531,11 @@ void RenderExecutor::TableReset(TablePair& pair) {
 	table.spec_plans = {};
 	++table.epoch;
 	pair = {.vs = pair.vs, .ps = pair.ps, .start_instance = pair.start_instance, .generation = pair.generation,
-	        .roles = std::move(pair.roles), .portable = pair.portable};
+	        .roles = std::move(pair.roles), .portable = pair.portable,
+	        .spec_tracker = {.respecializations = pair.spec_tracker.respecializations},
+	        .override_images = std::move(pair.override_images),
+	        .override_samplers = std::move(pair.override_samplers),
+	        .override_buffers = std::move(pair.override_buffers)};
 	pair.ClearSets();
 }
 
@@ -665,6 +701,10 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 			if (Role() != 0) return Spec::Refuse("table: shaders changed"), TableResult::Native;
 			const auto write = CatalogWrite();
 			pair.portable    = {};
+			pair.spec_tracker.respecializations = 0;
+			pair.override_images = {};
+			pair.override_samplers = {};
+			pair.override_buffers = {};
 			Spec::Refuse("reset: shader hash changed");
 			TableReset(pair);
 		}
@@ -703,7 +743,11 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 			            .has_pixel      = sibling->has_pixel,
 			            .generation     = sibling->generation,
 			            .roles          = std::move(sibling->roles),
-			            .portable       = sibling->portable};
+			            .portable       = sibling->portable,
+			            .spec_tracker   = {.respecializations = sibling->spec_tracker.respecializations},
+			            .override_images   = std::move(sibling->override_images),
+			            .override_samplers = std::move(sibling->override_samplers),
+			            .override_buffers  = std::move(sibling->override_buffers)};
 			sibling->ClearSets();
 		}
 	}
@@ -835,6 +879,7 @@ bool RenderExecutor::TableContinue(CommandBuffer& buffer, std::span<const uint64
 	auto& table = OwnTable();
 	Spec::Refuse("continue: tried");
 	if (table.last_pair == nullptr) return Spec::Refuse("continue: no last pair"), false;
+	if (table.last_pair->respecialize) return Spec::Refuse("continue: respecialize"), false;
 	const bool indexed = direct == nullptr || direct->indexed;
 	if (buffer.IsInvalid() || indexed != table.last_indexed ||
 	    (indexed && (index_base == 0 || index_bytes == 0)) || commands.size() > 64)
@@ -845,6 +890,7 @@ bool RenderExecutor::TableContinue(CommandBuffer& buffer, std::span<const uint64
 		return Spec::Refuse(g_table_offsets_key < 0 || table.last_pair->start_instance < 0 ? "continue: direct/indirect switch"
 		                                                                                   : "continue: other offsets"), false;
 	auto&       variant = table.last_pair->variants[table.last_variant];
+	if (variant.owner != nullptr && variant.owner->respecialize) return Spec::Refuse("continue: respecialize"), false;
 	const auto& emit    = m_native_xpr->emit;
 	if (emit.generation != m_context.GetCommandScheduler().GetDynamicState().Generation())
 		return Spec::Refuse("continue: emit generation"), false;
@@ -935,8 +981,12 @@ RenderExecutor::TableImageSet* RenderExecutor::TableResolveSet(CommandBuffer& bu
 		        pair.uses_image_heap ? &pair.tables[st]->specialization : nullptr))
 			return refuse("resources that do not specialize");
 		if (specialization.images != pair.tables[st]->specialization.images ||
-		    specialization.samplers != pair.tables[st]->specialization.samplers)
+		    specialization.samplers != pair.tables[st]->specialization.samplers) {
+			set->spec_refused      = true;
+			set->spec_images[st]   = specialization.images;
+			set->spec_samplers[st] = specialization.samplers;
 			return refuse(st == 0 ? "another specialization (VS)" : "another specialization (PS)");
+		}
 		table.runtimes[st] = {.module = pair.tables[st], .resources = &snapshot};
 	}
 	struct Unbind {
@@ -1530,7 +1580,17 @@ RenderExecutor::TableImageSet* RenderExecutor::TableSet(CommandBuffer& buffer, T
 		if (set == nullptr) return Spec::Refuse("set: none resolved"), nullptr;
 	}
 	set->used_frame.store(frame, std::memory_order_relaxed);
-	if (set->refused) return LiveCounters::Add(LiveCounters::TableRefusedSets), Spec::Refuse("table: refused set"), nullptr;
+	if (set->refused) {
+		if (set->spec_refused && Role() == 0 && !pair.respecialize && pair.spec_tracker.NoteMiss()) {
+			const auto write = CatalogWrite();
+			for (uint32_t st = 0; st < 2; ++st) {
+				if (!set->spec_images[st].empty()) pair.override_images[st] = set->spec_images[st];
+				if (!set->spec_samplers[st].empty()) pair.override_samplers[st] = set->spec_samplers[st];
+			}
+			pair.respecialize = true;
+		}
+		return LiveCounters::Add(LiveCounters::TableRefusedSets), Spec::Refuse("table: refused set"), nullptr;
+	}
 	if (!TableValidateSet(*set)) {
 		Spec::Refuse("set: validation failed");
 		if (Spec::Current() != nullptr) return Spec::Refuse("table: set validation"), nullptr;
@@ -1798,10 +1858,77 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			                      table.spec_meta[st][i][2] == words4[3];
 			if (!spec_hit) {
 				if (!specialized(st, i, words4)) {
-					if (Role() == 0 && i < 32 && ((plan.runtime_formats >> i) & 1u) != 0 && ((pair.portable[st] >> i) & 1u) == 0) {
+					const bool fmt_portable = i < 32 && ((plan.runtime_formats >> i) & 1u) != 0 && ((pair.portable[st] >> i) & 1u) == 0;
+					if (Role() == 0 && fmt_portable) {
 						const auto write = CatalogWrite();
 						pair.portable[st] |= 1u << i;
 						pair.respecialize = true;
+					} else if (Role() == 0 && !pair.respecialize && pair.spec_tracker.NoteMiss()) {
+						std::array<std::vector<ShaderRecompiler::IR::ResourceSpecialization::Buffer>, 2> next_buffers;
+						size_t at = 0;
+						for (uint32_t ost = 0; ost < stages; ++ost) {
+							if (pair.plans[ost] == nullptr || pair.tables[ost] == nullptr ||
+							    pair.programs[ost] == nullptr)
+								break;
+							const auto& stage_plan = pair.programs[ost]->table_plan;
+							auto&       snapshot   = table.snapshots[ost];
+							snapshot.buffers.resize(stage_plan.buffers.size());
+							if (table.entries[ost].size() < stage_plan.buffers.size()) break;
+							for (size_t bi = 0; bi < stage_plan.buffers.size(); ++bi) {
+								snapshot.buffers[bi]             = {};
+								snapshot.buffers[bi].dword_count = 4;
+								std::copy_n(table.entries[ost][bi].first.begin(), 4,
+								            snapshot.buffers[bi].dwords.begin());
+							}
+							bool ok = true;
+							const auto take_word = [&](uint32_t count,
+							                           ShaderRecompiler::IR::DescriptorValue& value) {
+								if (at + count > table.words.size()) {
+									ok = false;
+									return;
+								}
+								value             = {};
+								value.dword_count = count;
+								std::copy_n(table.words.begin() + static_cast<std::ptrdiff_t>(at), count,
+								            value.dwords.begin());
+								at += count;
+							};
+							const auto base_images = pair.plans[ost]->info.images.size();
+							snapshot.images.resize(base_images);
+							for (size_t ii = 0; ok && ii < base_images; ++ii) {
+								if (stage_plan.images[ii].count != 0) take_word(stage_plan.images[ii].count, snapshot.images[ii]);
+								else snapshot.images[ii] = {.dword_count = 8u};
+							}
+							snapshot.samplers.resize(stage_plan.samplers.size());
+							for (size_t si = 0; ok && si < stage_plan.samplers.size(); ++si)
+								take_word(stage_plan.samplers[si].count, snapshot.samplers[si]);
+							if (!ok) break;
+							snapshot.flattened_srt.clear();
+							uint32_t user_words = 0;
+							for (const auto reg: pair.programs[ost]->info.user_data_registers)
+								user_words =
+								    std::max<uint32_t>(user_words, reg - pair.programs[ost]->user_data_base + 1);
+							snapshot.user_data.assign(user_words, 0u);
+							snapshot.specialization_reads.clear();
+							snapshot.image_tables.clear();
+							snapshot.uniform_fill = {};
+							if (m_context.GetPipelineCache().SpecializeDirectResources(
+							        *pair.plans[ost], snapshot, table.specialization,
+							        pair.uses_image_heap ? &pair.tables[ost]->specialization : nullptr) &&
+							    table.specialization.buffers.size() ==
+							        pair.tables[ost]->specialization.buffers.size() &&
+							    table.specialization.buffers != pair.tables[ost]->specialization.buffers) {
+								next_buffers[ost] = table.specialization.buffers;
+							}
+						}
+						if (!next_buffers[0].empty() || !next_buffers[1].empty()) {
+							const auto write = CatalogWrite();
+							for (uint32_t ost = 0; ost < stages; ++ost) {
+								if (!next_buffers[ost].empty())
+									pair.override_buffers[ost] = std::move(next_buffers[ost]);
+							}
+							pair.respecialize = true;
+						}
 					}
 					return Spec::Refuse("blocks: another V# specialization"), false;
 				}
@@ -2973,6 +3100,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	table.last_indexed = indexed;
 	table.images_epoch = texture_cache.ImagesEpoch();
 	LiveCounters::Add(LiveCounters::TableDraws, std::max<size_t>(commands.size(), 1));
+	if (Role() == 0) active.spec_tracker.NoteHit();
 	return TableResult::Drawn;
 }
 
@@ -3303,10 +3431,19 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 			}
 			return result;
 		};
-		const auto vertex_portable = portable(state.vertex_info[0].stage, *vertex_plan, vertex_params, target.portable[0]);
-		const auto pixel_portable  = state.ps_active
-		                                 ? portable(state.ps_input_info.stage, *pixel_plan, pixel_params, target.portable[1])
-		                                 : ShaderRecompiler::IR::ResourceSpecialization {};
+		auto vertex_portable = portable(state.vertex_info[0].stage, *vertex_plan, vertex_params, target.portable[0]);
+		auto pixel_portable  = state.ps_active
+		                           ? portable(state.ps_input_info.stage, *pixel_plan, pixel_params, target.portable[1])
+		                           : ShaderRecompiler::IR::ResourceSpecialization {};
+		const bool has_override = !target.override_images[0].empty() || !target.override_images[1].empty() ||
+		                          !target.override_samplers[0].empty() || !target.override_samplers[1].empty() ||
+		                          !target.override_buffers[0].empty() || !target.override_buffers[1].empty();
+		TableApplyBufferOverride(vertex_portable.buffers, target.override_buffers[0], target.portable[0]);
+		TableApplyImageSamplerOverride(vertex_portable, target.override_images[0], target.override_samplers[0]);
+		if (state.ps_active) {
+			TableApplyBufferOverride(pixel_portable.buffers, target.override_buffers[1], target.portable[1]);
+			TableApplyImageSamplerOverride(pixel_portable, target.override_images[1], target.override_samplers[1]);
+		}
 		using ShaderRecompiler::IR::PushData;
 		auto pixel_cursor = PushData::GraphicsStageCursor(ShaderType::Pixel);
 		auto vertex_cursor = PushData::GraphicsStageCursor(ShaderType::Vertex);
@@ -3316,6 +3453,13 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 		auto vertex = pipelines.GetVertexProgramTable(vertex_params, state.vertex_info[0], vertex_portable, vertex_cursor);
 		using Status = PipelineCache::TableStatus;
 		if (vertex.status == Status::Refused || (state.ps_active && pixel.status == Status::Refused)) {
+			if (has_override) {
+				target.override_images = {};
+				target.override_samplers = {};
+				target.override_buffers = {};
+				target.spec_tracker.respecializations = TableSpecTracker::MaxRespecializations;
+				return CompileStatus::Refused;
+			}
 			const auto* why  = vertex.status == Status::Refused ? vertex.refusal : pixel.refusal;
 			const auto  text = std::string(vertex.status == Status::Refused ? "program refused (vertex): "
 			                                                                : "program refused (pixel): ") +
@@ -3396,6 +3540,13 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 		};
 		if (!serves(vertex.module) || (state.ps_active && !serves(pixel.module)) ||
 		    !push_fits(vertex.module, state.ps_active ? pixel.module : nullptr)) {
+			if (has_override) {
+				target.override_images = {};
+				target.override_samplers = {};
+				target.override_buffers = {};
+				target.spec_tracker.respecializations = TableSpecTracker::MaxRespecializations;
+				return CompileStatus::Refused;
+			}
 			const auto* module = !serves(vertex.module) ? vertex.module
 			                     : (state.ps_active && !serves(pixel.module)) ? pixel.module
 			                                                                  : nullptr;
@@ -3410,6 +3561,9 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 		}
 		const auto commit = [&] {
 			target.pending     = false;
+			target.override_images = {};
+			target.override_samplers = {};
+			target.override_buffers = {};
 			Spec::Refuse("store: programs set");
 			target.tables      = {vertex.module, state.ps_active ? pixel.module : nullptr};
 			target.programs    = {&vertex.module->info, state.ps_active ? &pixel.module->info : nullptr};
