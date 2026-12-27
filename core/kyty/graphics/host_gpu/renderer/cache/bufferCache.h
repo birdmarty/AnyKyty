@@ -565,16 +565,11 @@ private:
 	void NoteWrite(uint64_t vaddr, uint64_t size, HeapWriteSource writer = HeapWriteSource::Immediate) {
 		InvalidateAheadMirror(vaddr, size);
 		InvalidateGpuOrderedLabels(vaddr, size);
-		if (!m_wait_labels.empty()) {
-			const uint64_t begin = vaddr & ~uint64_t {3};
+		if (size != 0 && m_wait_label_count != 0) {
+			const uint64_t begin = vaddr >= 3u ? vaddr - 3u : 0u;
 			const uint64_t end   = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
-			if (MayOverlapWaitLabels(begin, end)) {
-				const auto first = m_wait_labels.lower_bound(begin);
-				const auto last  = m_wait_labels.lower_bound(end);
-				if (first != last) {
-					m_wait_labels.erase(first, last);
-					RebuildWaitLabelFilter();
-				}
+			if (MayOverlapWaitLabels(begin, end) && EraseWaitLabelWords(begin, end)) {
+				RebuildWaitLabelFilter();
 			}
 		}
 		if (m_trace_writers && size != 0) {
@@ -625,19 +620,32 @@ private:
 	mutable std::mutex                                m_readback_state_mutex;
 	RangeSet                                          m_gpu_modified_ranges;
 	std::atomic<uint64_t>                             m_gpu_modified_remove_epoch {0};
-	std::map<uint64_t, uint64_t> m_wait_labels;
-	uint64_t                     m_wait_label_min = UINT64_MAX;
-	uint64_t                     m_wait_label_max = 0;
-	std::array<uint64_t, 4>      m_wait_label_pages {};
+	struct WaitLabelRange {
+		uint64_t end  = 0;
+		uint64_t tick = 0;
+	};
+	std::array<std::map<uint64_t, WaitLabelRange>, 4> m_wait_labels;
+	size_t                                            m_wait_label_count    = 0;
+	uint64_t                                          m_wait_label_min_tick = UINT64_MAX;
+	uint64_t                                          m_wait_label_min      = UINT64_MAX;
+	uint64_t                                          m_wait_label_max      = 0;
+	std::array<uint64_t, 4>                           m_wait_label_pages {};
+	bool EraseWaitLabelWords(uint64_t begin, uint64_t end);
 	static uint32_t WaitLabelPageBit(uint64_t page) noexcept {
 		return static_cast<uint32_t>((page * 0x9e3779b97f4a7c15ull) >> 56u);
 	}
-	void NoteWaitLabelFilter(uint64_t address, uint64_t bytes) noexcept {
-		if (bytes == 0) return;
-		const uint64_t last_word_end = address + ((bytes - 1u) & ~uint64_t {3u}) + sizeof(uint32_t);
+	void NoteWaitLabelFilter(uint64_t address, uint64_t span) noexcept {
+		if (span == 0) return;
+		const uint64_t last_word_end = address + span;
 		if (address < m_wait_label_min) m_wait_label_min = address;
 		if (last_word_end > m_wait_label_max) m_wait_label_max = last_word_end;
-		for (auto page = address >> 12u; page <= (last_word_end - 1u) >> 12u; ++page) {
+		const auto first_page = address >> 12u;
+		const auto last_page  = (last_word_end - 1u) >> 12u;
+		if (last_page - first_page >= 256u) {
+			m_wait_label_pages.fill(~uint64_t {0});
+			return;
+		}
+		for (auto page = first_page; page <= last_page; ++page) {
 			const auto bit = WaitLabelPageBit(page);
 			m_wait_label_pages[bit >> 6u] |= uint64_t {1} << (bit & 63u);
 		}
@@ -646,16 +654,30 @@ private:
 		m_wait_label_min   = UINT64_MAX;
 		m_wait_label_max   = 0;
 		m_wait_label_pages = {};
-		if (m_wait_labels.empty()) return;
-		m_wait_label_min = m_wait_labels.begin()->first;
-		m_wait_label_max = m_wait_labels.rbegin()->first + sizeof(uint32_t);
-		for (const auto& entry: m_wait_labels) {
-			const auto bit = WaitLabelPageBit(entry.first >> 12u);
-			m_wait_label_pages[bit >> 6u] |= uint64_t {1} << (bit & 63u);
+		if (m_wait_label_count == 0) return;
+		bool saturated = false;
+		for (const auto& map: m_wait_labels) {
+			if (map.empty()) continue;
+			m_wait_label_min = std::min(m_wait_label_min, map.begin()->first);
+			m_wait_label_max = std::max(m_wait_label_max, map.rbegin()->second.end);
+			if (saturated) continue;
+			for (const auto& [r_begin, range]: map) {
+				const auto first_page = r_begin >> 12u;
+				const auto last_page  = (range.end - 1u) >> 12u;
+				if (last_page - first_page >= 256u) {
+					m_wait_label_pages.fill(~uint64_t {0});
+					saturated = true;
+					break;
+				}
+				for (auto page = first_page; page <= last_page; ++page) {
+					const auto bit = WaitLabelPageBit(page);
+					m_wait_label_pages[bit >> 6u] |= uint64_t {1} << (bit & 63u);
+				}
+			}
 		}
 	}
 	[[nodiscard]] bool MayOverlapWaitLabels(uint64_t begin, uint64_t end) const noexcept {
-		if (m_wait_labels.empty() || end <= begin || end <= m_wait_label_min || begin >= m_wait_label_max) {
+		if (m_wait_label_count == 0 || end <= begin || end <= m_wait_label_min || begin >= m_wait_label_max) {
 			return false;
 		}
 		const auto first_page = begin >> 12u;
