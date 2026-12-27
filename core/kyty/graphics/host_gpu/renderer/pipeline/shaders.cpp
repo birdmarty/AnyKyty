@@ -2243,6 +2243,17 @@ public:
 		};
 	}
 
+	std::array<std::shared_ptr<StoredSpirv>, 4> ReleaseAcquiredSpirv() {
+		std::array<std::shared_ptr<StoredSpirv>, 4> released {};
+		for (size_t i = 0; i < m_acquired.size(); ++i) {
+			const auto* stage = std::exchange(m_acquired[i], nullptr);
+			if (stage != nullptr && !stage->module && stage->stored != nullptr) {
+				released[i] = stage->stored;
+			}
+		}
+		return released;
+	}
+
 	void ApplyLayout(PipelineCache::Pipeline& pipeline) {
 		GraphicsLayoutBindings(m_stages, pipeline.native_bindings).Apply(m_graphics, pipeline);
 	}
@@ -2520,10 +2531,11 @@ BuiltGraphicsPipelineLibrary CreateGraphicsPipelineLibrary(
 	if (!pipeline) {
 		return {};
 	}
-	return {.pipeline      = pipeline,
-	        .owned_modules = state.ReleaseGeneratedModules(),
-	        .restored      = state.Restored(),
-	        .binary_hash   = LastPipelineBinaryHash()};
+	return {.pipeline       = pipeline,
+	        .owned_modules  = state.ReleaseGeneratedModules(),
+	        .acquired_spirv = state.ReleaseAcquiredSpirv(),
+	        .restored       = state.Restored(),
+	        .binary_hash    = LastPipelineBinaryHash()};
 }
 
 bool GraphicsPipelineLibraryOnDisk(GraphicContext& graphics, vk::PipelineLayout layout, const GraphicsPipelineKey& key,

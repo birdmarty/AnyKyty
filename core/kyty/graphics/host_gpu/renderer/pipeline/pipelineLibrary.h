@@ -48,10 +48,11 @@ vk::Result CreateGraphicsPipelineWhole(GraphicContext& graphics, const PipelineC
                                        vk::PipelineCache cache, vk::PipelineCreateFlags flags,
                                        vk::Pipeline& out, bool* restored = nullptr);
 struct BuiltGraphicsPipelineLibrary {
-	vk::Pipeline                    pipeline = nullptr;
-	std::array<vk::ShaderModule, 3> owned_modules {};
-	bool                            restored    = false;
-	uint64_t                        binary_hash = 0;
+	vk::Pipeline                                pipeline = nullptr;
+	std::array<vk::ShaderModule, 3>             owned_modules {};
+	std::array<std::shared_ptr<StoredSpirv>, 4> acquired_spirv {};
+	bool                                        restored    = false;
+	uint64_t                                    binary_hash = 0;
 };
 
 BuiltGraphicsPipelineLibrary CreateGraphicsPipelineLibrary(

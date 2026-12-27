@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/graphicsDefects.h"
+#include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 
 #include <algorithm>
 #include <array>
@@ -41,6 +42,11 @@ void DestroyLibrary(vk::Device device, const BuiltGraphicsPipelineLibrary& libra
 	MemoryTelemetry::Destroy(device, library.pipeline);
 	for (const auto module: library.owned_modules) {
 		device.destroyShaderModule(module, nullptr);
+	}
+	for (const auto& spirv: library.acquired_spirv) {
+		if (spirv != nullptr) {
+			spirv->Release(device);
+		}
 	}
 }
 
