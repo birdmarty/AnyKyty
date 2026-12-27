@@ -45,7 +45,10 @@ bool TableBufferSpecialized(const ShaderRecompiler::IR::BufferResource&         
 	const bool any_stride = !swizzle && (specialized.packed_stride & (1u << 14u)) == 0u &&
 	                        resource.indirect_root == ShaderRecompiler::IR::BufferResource::NoIndirectBuffer &&
 	                        resource.indirect_resources.empty();
-	const auto stride_bits = any_stride ? ~0x3fffu : ~0u;
+	const auto stride_bits =
+	    any_stride ? ~(ShaderRecompiler::IR::BufferStrideMask | ShaderRecompiler::IR::StructuredBufferBounds |
+	                   ShaderRecompiler::IR::BufferResource::IndexCheckBit)
+	               : ~0u;
 	return (packed_stride & stride_bits) == (specialized.packed_stride & stride_bits) &&
 	       (runtime_format ||
 	        ((resource.formatted ? descriptor.Format() : Prospero::BufferFormat::kInvalid) == specialized.descriptor_format &&
@@ -1793,7 +1796,15 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 		ShaderBufferResource descriptor;
 		std::copy_n(words4.begin(), 4, descriptor.fields);
 		if (descriptor.Type() != 0) return {0, 0};
-		return {words4[3], descriptor.Stride()};
+		const uint32_t stride = descriptor.Stride();
+		const uint32_t bounds =
+		    stride != 0u && descriptor.OutOfBounds() == 0u ? ShaderRecompiler::IR::StructuredBufferBounds : 0u;
+		const uint32_t index_check =
+		    descriptor.ChecksIndex() &&
+		            descriptor.GetSize() <= ShaderRecompiler::IR::BufferResource::MaxIndexCheckedSize
+		        ? ShaderRecompiler::IR::BufferResource::IndexCheckBit
+		        : 0u;
+		return {words4[3], stride | bounds | index_check};
 	};
 	const auto requested_of = [](const std::array<uint32_t, 4>& words4) -> uint64_t {
 		ShaderBufferResource descriptor;
@@ -3536,6 +3547,14 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 					if (descriptor.ChecksIndex() && descriptor.GetSize() <= BufferResource::MaxIndexCheckedSize) {
 						stride |= BufferResource::IndexCheckBit;
 					}
+				}
+			}
+			for (size_t i = 0; i < result.buffers.size() && i < plan.info.buffers.size(); ++i) {
+				auto& buffer = result.buffers[i];
+				if ((buffer.packed_stride & (1u << 14u)) == 0u &&
+				    buffer.indirect_root == BufferResource::NoIndirectBuffer &&
+				    plan.info.buffers[i].indirect_resources.empty()) {
+					buffer.packed_stride &= ~(StructuredBufferBounds | BufferResource::IndexCheckBit);
 				}
 			}
 			for (size_t i = 0; i < result.buffers.size() && i < 32; ++i) {

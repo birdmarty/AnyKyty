@@ -498,6 +498,16 @@ struct EmitterState {
 	std::vector<std::array<uint32_t, 4>>             table_pointers;
 	std::vector<uint32_t>                            table_lengths;
 	std::vector<uint32_t>                            table_strides;
+	struct TableBounds {
+		struct Records { uint32_t last, available; };
+		struct Offset { uint32_t max, allowed; };
+		std::map<std::pair<uint32_t, uint32_t>, Records> records;
+		std::map<std::pair<uint32_t, uint64_t>, Offset> offsets;
+	};
+	std::vector<uint32_t>                            table_structured_bounds;
+	std::vector<uint32_t>                            table_index_checks;
+	std::vector<uint32_t>                            table_max_checked_index;
+	std::vector<TableBounds>                         table_bounds;
 	std::vector<uint32_t>                            table_buffer_words;
 	uint32_t                                         uniform_buffer_variable = 0;
 	spv::StorageClass                                lds_storage_class = spv::StorageClassFunction;
