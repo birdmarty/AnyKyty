@@ -1531,11 +1531,23 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 	}
 	const auto merged_ranges = std::span(ranges).first(merged_count);
 
-	auto& cache = buffer.GetContext().GetBufferCache();
+	auto&       cache     = buffer.GetContext().GetBufferCache();
+	const auto& occlusion = buffer.GetContext().GetOcclusionQueries();
+	const bool  in_pass   = buffer.IsRendering();
 	for (auto& range: merged_ranges) {
 		const auto size =
 		    Libs::LibKernel::Memory::ClampRangeSize(range.base_address, range.RequestedSize());
 		range.acquired_end = range.base_address + size;
+		if (in_pass && size > BufferCache::CACHING_PAGESIZE && size <= uint64_t {64} * 1024u &&
+		    !occlusion.MayPrepareRead(range.base_address, size) &&
+		    cache.IsRegionCpuModified(range.base_address, size) &&
+		    !cache.IsRegionGpuModified(range.base_address, size)) {
+			if (const auto streamed = cache.StreamReadRange(range.base_address, size);
+			    streamed.first != nullptr) {
+				std::tie(range.buffer, range.offset) = streamed;
+				continue;
+			}
+		}
 		std::tie(range.buffer, range.offset) = cache.ObtainRange(range.base_address, size, false);
 	}
 
@@ -2056,7 +2068,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_
 	const auto& vp = buffer.GetRegisters().GetScreenViewport();
 	if ((vp.screen_scissor_right <= vp.screen_scissor_left ||
 	     vp.screen_scissor_bottom <= vp.screen_scissor_top) &&
-	    std::ranges::none_of(state.VertexStages(), HasShaderBufferWrites,
+	    std::ranges::none_of(state.VertexStages(), HasShaderSideEffects,
 	                         &ShaderVertexInputInfo::stage)) {
 		return false;
 	}
@@ -2151,10 +2163,20 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 		prepared.offset = cache.StreamUpload(source.host_data, source.size, 16);
 		prepared.buffer = stream.Handle();
 	} else {
-		auto [buffer_ptr, offset] =
-		    buffer.GetContext().GetBufferCache().ObtainRange(source.address, source.size, false);
-		prepared.buffer = buffer_ptr->Handle();
-		prepared.offset = offset;
+		auto&                        cache = buffer.GetContext().GetBufferCache();
+		std::pair<Buffer*, uint64_t> acquired {};
+		if (buffer.IsRendering() && source.size > BufferCache::CACHING_PAGESIZE &&
+		    source.size <= uint64_t {64} * 1024u &&
+		    !buffer.GetContext().GetOcclusionQueries().MayPrepareRead(source.address, source.size) &&
+		    cache.IsRegionCpuModified(source.address, source.size) &&
+		    !cache.IsRegionGpuModified(source.address, source.size)) {
+			acquired = cache.StreamReadRange(source.address, source.size);
+		}
+		if (acquired.first == nullptr) {
+			acquired = cache.ObtainRange(source.address, source.size, false);
+		}
+		prepared.buffer = acquired.first->Handle();
+		prepared.offset = acquired.second;
 	}
 	return prepared;
 }
@@ -2649,24 +2671,34 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	std::pair<Buffer*, uint64_t> args_buffer {};
 	std::pair<Buffer*, uint64_t> count_buffer {};
 	{
-		const BufferCache::ScopedUploadBatch upload_batch(m_context.GetBufferCache());
+		auto&       cache     = m_context.GetBufferCache();
+		const auto& occlusion = m_context.GetOcclusionQueries();
+		const auto  obtain_in_pass = [&](uint64_t addr, uint64_t sz) -> std::pair<Buffer*, uint64_t> {
+			if (buffer.IsRendering() && sz > BufferCache::CACHING_PAGESIZE &&
+			    sz <= uint64_t {64} * 1024u && !occlusion.MayPrepareRead(addr, sz) &&
+			    cache.IsRegionCpuModified(addr, sz) && !cache.IsRegionGpuModified(addr, sz)) {
+				if (const auto streamed = cache.StreamReadRange(addr, sz); streamed.first != nullptr) {
+					return streamed;
+				}
+			}
+			return cache.ObtainRange(addr, sz, false);
+		};
+		const BufferCache::ScopedUploadBatch upload_batch(cache);
 		if (!mesh_active) {
 			AcquireVertexBuffers(buffer, state.vertex_info[0], vertex_bindings);
 			index_binding = PrepareIndexBuffer(buffer, index_source);
 		} else if (draw.indexed) {
-			const auto [indices, offset] =
-			    m_context.GetBufferCache().ObtainRange(index_begin, index_end - index_begin, false);
+			const auto [indices, offset] = obtain_in_pass(index_begin, index_end - index_begin);
 			mesh_indices = indices->BufferDeviceAddress() + offset + (index_source.address & 3u);
 		}
 		if (emit.indirect.address != 0) {
 			const auto size = static_cast<uint64_t>(emit.indirect.count - 1) * emit.indirect.stride +
 			                  (draw.indexed ? sizeof(vk::DrawIndexedIndirectCommand)
 			                                : sizeof(vk::DrawIndirectCommand));
-			args_buffer = m_context.GetBufferCache().ObtainRange(emit.indirect.address, size, false);
+			args_buffer = obtain_in_pass(emit.indirect.address, size);
 			EXIT_IF((args_buffer.second & 3u) != 0);
 			if (emit.indirect.count_address != 0) {
-				count_buffer = m_context.GetBufferCache().ObtainRange(emit.indirect.count_address,
-				                                                       sizeof(uint32_t), false);
+				count_buffer = obtain_in_pass(emit.indirect.count_address, sizeof(uint32_t));
 				EXIT_IF(count_buffer.first == nullptr || (count_buffer.second & 3u) != 0);
 			}
 		}
@@ -3226,7 +3258,10 @@ bool RenderExecutor::ResolveColorTargets(CommandBuffer& buffer) {
 }
 
 bool RenderExecutor::MatchThinTargets(const HW::Context& hw, uint32_t mrt_mask, const RenderState& rendering,
-                                      uint32_t target_count, std::span<const uint32_t> target_images) {
+                                      uint32_t target_count, std::span<const uint32_t> target_images,
+                                      std::span<const uint64_t> target_serials,
+                                      std::span<const vk::AccessFlags2> target_access,
+                                      std::span<const uint32_t> bound_image_ids) {
 	if (m_render_target_memo == nullptr || !m_render_target_memo->valid) {
 		return false;
 	}
@@ -3239,20 +3274,51 @@ bool RenderExecutor::MatchThinTargets(const HW::Context& hw, uint32_t mrt_mask, 
 	if (target_count != count) {
 		return false;
 	}
-	auto& cache = m_context.GetTextureCache();
+	const auto is_readonly_layout = [](vk::ImageLayout layout) {
+		switch (layout) {
+			case vk::ImageLayout::eDepthStencilReadOnlyOptimal:
+			case vk::ImageLayout::eShaderReadOnlyOptimal:
+			case vk::ImageLayout::eDepthReadOnlyOptimal:
+			case vk::ImageLayout::eStencilReadOnlyOptimal:
+			case vk::ImageLayout::eReadOnlyOptimal: return true;
+			default: return false;
+		}
+	};
+	constexpr vk::AccessFlags2 RepeatedWrites =
+	    vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderWrite |
+	    vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eShaderStorageWrite;
+	auto&      cache       = m_context.GetTextureCache();
+	const auto state_ready = [&](ImageId id, uint32_t index, vk::ImageView expected_view,
+	                             vk::ImageView memo_view, vk::ImageLayout expected_layout) {
+		const auto* img = cache.m_slot_images.try_get(id);
+		if (target_images[index] != id.index || img == nullptr || !img->registered ||
+		    img->serial != target_serials[index] || img->depth_id || img->binding.needs_rebind ||
+		    img->binding.is_bound || expected_view == nullptr || expected_view != memo_view ||
+		    std::ranges::any_of(bound_image_ids, [&](uint32_t bound_id) { return bound_id == id.index; }) ||
+		    !img->backing.subresource_states.empty()) {
+			return false;
+		}
+		const auto& state = img->backing.state;
+		if (state.layout != expected_layout || (state.access_mask & RepeatedWrites)) {
+			return false;
+		}
+		const auto expected_access = target_access[index];
+		if (is_readonly_layout(expected_layout)) {
+			return !(expected_access & ~state.access_mask);
+		}
+		return state.access_mask == expected_access;
+	};
 	for (uint32_t i = 0; i < targets.color_count; i++) {
 		const auto& target = targets.colors[i];
-		const auto* img    = cache.m_slot_images.try_get(target.image_id);
-		if (target_images[i] != target.image_id.index || img == nullptr || !img->registered ||
-		    rendering.color_attachments[target.target_slot].image_view != memo.color_views[i]) {
+		const auto& att    = rendering.color_attachments[target.target_slot];
+		if (!state_ready(target.image_id, i, att.image_view, memo.color_views[i], att.image_layout)) {
 			return false;
 		}
 	}
 	if (targets.depth.image_id) {
-		const auto  i   = targets.color_count;
-		const auto* img = cache.m_slot_images.try_get(targets.depth.image_id);
-		if (target_images[i] != targets.depth.image_id.index || img == nullptr || !img->registered ||
-		    rendering.depth_stencil_attachment.image_view != memo.depth_view) {
+		const auto& att = rendering.depth_stencil_attachment;
+		if (!state_ready(targets.depth.image_id, targets.color_count, att.image_view, memo.depth_view,
+		                 att.image_layout)) {
 			return false;
 		}
 	}
@@ -3263,10 +3329,12 @@ bool RenderExecutor::PrepareThinTargets(CommandBuffer& buffer, uint32_t mrt_mask
                                           const RenderState& learned_rendering, uint32_t target_count,
                                           uint32_t color_count, std::span<const uint32_t> target_images,
                                           std::span<const uint64_t> target_serials,
+                                          std::span<const vk::AccessFlags2> target_access,
                                           std::span<const uint32_t> bound_image_ids, RenderState& rendering_out,
                                           bool& targets_acquired) {
 	const auto& hw = buffer.GetRegisters();
-	if (MatchThinTargets(hw, mrt_mask, learned_rendering, target_count, target_images)) {
+	if (MatchThinTargets(hw, mrt_mask, learned_rendering, target_count, target_images, target_serials,
+	                     target_access, bound_image_ids)) {
 		m_render_targets_reused = true;
 		rendering_out           = learned_rendering;
 		targets_acquired        = false;
@@ -3323,6 +3391,7 @@ void RenderExecutor::CommitThinTargets(const RenderState& rendering, uint32_t ta
 		image.binding.attachment_access      = target_access[i];
 		image.write_count++;
 		image.ContentChanged();
+		image.NotifyDepthCopies();
 	};
 	for (uint32_t i = 0; i < targets.color_count && i < target_count; i++) {
 		const auto& target = targets.colors[i];

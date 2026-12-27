@@ -680,7 +680,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	static_assert(sizeof(metadata) == HOST_TABLE_OFFSET + sizeof(uint64_t) && sizeof(metadata) <= RESIDENCY_OFFSET);
 	EXIT_IF(m_host_view->TableAddress() == 0);
 	const auto source = m_staging_buffer.Copy(metadata, sizeof(metadata), alignof(uint64_t));
-	GetFaultBuffer()->CopyFrom(m_scheduler.Current(), m_staging_buffer, source, 0, sizeof(metadata));
+	GetFaultBuffer()->CopyFrom(m_scheduler.Current(), m_staging_buffer, source, 0, sizeof(metadata), false);
 	m_residency_words.resize(RESIDENCY_SIZE / sizeof(uint32_t));
 	m_scheduler.SetSubmitHook(
 	    [](void* self, CommandBuffer& command, SubmitInfo& submit) {
@@ -2855,7 +2855,7 @@ void BufferCache::SetResident(uint64_t begin, uint64_t end, bool resident) {
 	const auto bytes = (finish - changed) * sizeof(uint32_t);
 	const auto source = m_staging_buffer.Copy(m_residency_words.data() + changed, bytes, sizeof(uint32_t));
 	GetFaultBuffer()->CopyFrom(m_scheduler.Current(), m_staging_buffer, source,
-	                           RESIDENCY_OFFSET + changed * sizeof(uint32_t), bytes);
+	                           RESIDENCY_OFFSET + changed * sizeof(uint32_t), bytes, false);
 }
 
 void BufferCache::NoteBlockRegions(uint64_t begin, uint64_t end, bool insert) {
@@ -3152,6 +3152,7 @@ std::pair<Buffer*, uint64_t> BufferCache::StreamReadRange(uint64_t vaddr, uint64
 	auto&      stream = (*m_stream_memo)[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull >> 32u) % StreamMemoSlots];
 	if (stream.vaddr == vaddr && stream.size == size && stream.window == window &&
 	    stream.lap == m_stream_buffer.Lap() && stream.write_generation == GpuWriteGeneration()) {
+		m_stream_buffer.ExtendWatch(stream.lap, stream.offset, size, m_scheduler.CurrentTick());
 		return {&m_stream_buffer, stream.offset};
 	}
 	const auto alignment =
@@ -3180,6 +3181,7 @@ std::optional<uint64_t> BufferCache::FindStreamCopy(uint64_t vaddr, uint64_t siz
 	if (stream.vaddr == vaddr && stream.size == size &&
 	    stream.window == m_scheduler.Context().GetRenderExecutor().DrawWindow() &&
 	    stream.lap == m_stream_buffer.Lap() && stream.write_generation == GpuWriteGeneration()) {
+		m_stream_buffer.ExtendWatch(stream.lap, stream.offset, size, m_scheduler.CurrentTick());
 		return stream.offset;
 	}
 	return std::nullopt;
@@ -3262,6 +3264,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 		auto&      stream = (*m_stream_memo)[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull >> 32u) % StreamMemoSlots];
 		if (stream.vaddr == vaddr && stream.size == size && stream.window == window && stream.lap == m_stream_buffer.Lap() &&
 		    stream.write_generation == GpuWriteGeneration()) {
+			m_stream_buffer.ExtendWatch(stream.lap, stream.offset, size, m_scheduler.CurrentTick());
 			return {&m_stream_buffer, stream.offset};
 		}
 		if (m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
@@ -3589,18 +3592,62 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		return;
 	}
 
-	auto& command = m_scheduler.Current();
 	if (dst_memory) {
 		m_texture_cache.InvalidateMemoryFromGPU(dst_vaddr, size);
 	}
-	auto [src, src_offset] = src_memory ? ObtainRange(src_vaddr, size, false, true)
-	                                    : std::pair {&m_gds_buffer, src_vaddr};
-	auto [dst, dst_offset] = dst_memory ? ObtainRange(dst_vaddr, size, true, true)
-	                                    : std::pair {&m_gds_buffer, dst_vaddr};
+	bool can_stream_src = false;
+	if (src_memory) {
+		constexpr uint64_t MaxStreamCopyBytes = 64u * 1024u;
+		const bool         overlaps = dst_memory && src_vaddr < dst_vaddr + size && dst_vaddr < src_vaddr + size;
+		if (!overlaps && size <= MaxStreamCopyBytes && !IsRegionGpuModified(src_vaddr, size) &&
+		    !m_texture_cache.FindImageFromRange(src_vaddr, size) &&
+		    m_texture_cache.WriteBackTick(src_vaddr, size) == 0 &&
+		    (size <= CACHING_PAGESIZE || m_memory_tracker.IsRegionCpuModified(src_vaddr, size))) {
+			MaterializeWaitLabels(src_vaddr, size);
+			if (m_resources != nullptr && m_resources->HasReplayedWrites()) {
+				m_resources->ApplyReplayedWrites(src_vaddr, size);
+			}
+			can_stream_src = !IsRegionGpuModified(src_vaddr, size);
+		}
+	}
+	std::pair<Buffer*, uint64_t> src_pair {&m_gds_buffer, src_vaddr};
+	std::pair<Buffer*, uint64_t> dst_pair {&m_gds_buffer, dst_vaddr};
+	bool                         src_is_stream = false;
+	if (can_stream_src) {
+		dst_pair = dst_memory ? ObtainRange(dst_vaddr, size, true, true) : std::pair {&m_gds_buffer, dst_vaddr};
+		const auto [mapped, offset] = m_stream_buffer.Map(size, 16);
+		EXIT_IF(mapped == nullptr);
+		if (const void* backing = Libs::LibKernel::Memory::FindBackingPointer(src_vaddr, size)) {
+			if (auto* copies = m_scheduler.HostCopies();
+			    copies != nullptr && m_stream_buffer.IsCoherent() && GuestGpu::IsGpuThread()) {
+				copies->CopyInline(mapped, backing, size);
+			} else {
+				std::memcpy(mapped, backing, size);
+			}
+		} else if (!LibKernel::Memory::TryReadBacking(src_vaddr, mapped, size) &&
+		           !LibKernel::Memory::CopySparseMemory(src_vaddr, mapped, size)) {
+			EXIT("BufferCache: failed to read sparse guest buffer memory at 0x%" PRIx64
+			     " size 0x%" PRIx64 "\n",
+			     src_vaddr, size);
+		}
+		m_stream_buffer.Commit();
+		src_pair      = {&m_stream_buffer, offset};
+		src_is_stream = true;
+	} else {
+		if (src_memory) {
+			src_pair      = ObtainRange(src_vaddr, size, false, true);
+			src_is_stream = src_pair.first == &m_stream_buffer;
+		}
+		if (dst_memory) {
+			dst_pair = ObtainRange(dst_vaddr, size, true, true);
+		}
+	}
+	auto [src, src_offset] = src_pair;
+	auto [dst, dst_offset] = dst_pair;
 	if (dst_memory) {
 		m_texture_cache.ProtectPendingImageWriteBacks(dst_vaddr, size);
 	}
-	dst->CopyFrom(command, *src, src_offset, dst_offset, size);
+	dst->CopyFrom(m_scheduler.Current(), *src, src_offset, dst_offset, size, !src_is_stream);
 	if (dst_memory) {
 		m_texture_cache.ApplyPartialBufferCopy(dst_vaddr, size, *dst, dst_offset);
 	}
@@ -3804,7 +3851,7 @@ void BufferCache::WriteStreamLabel(uint64_t address, const void* data, uint64_t 
 	if (m_upload_batching) RecordUploadBatch();
 	m_texture_cache.ProtectPendingImageWriteBacks(address, size);
 	const auto source_offset = StreamUpload(data, size, sizeof(uint32_t));
-	buffer->CopyFrom(m_scheduler.Current(), m_stream_buffer, source_offset, offset, size);
+	buffer->CopyFrom(m_scheduler.Current(), m_stream_buffer, source_offset, offset, size, false);
 	m_texture_cache.ApplyPartialBufferCopy(address, size, *buffer, offset);
 }
 
@@ -5605,18 +5652,50 @@ bool BufferCache::CompactCurrentGpuLinesLocked() noexcept {
 }
 
 bool BufferCache::InsertCurrentGpuLineRangeLocked(uint64_t vaddr, uint64_t end) noexcept {
-	for (auto& range: m_gpu_line_current_ranges) {
-		const auto re = range.end.load(std::memory_order_relaxed);
+	const size_t limit = m_gpu_line_current_range_limit.load(std::memory_order_relaxed);
+	if (limit == 0) {
+		m_gpu_line_gen.fetch_add(1, std::memory_order_acq_rel);
+		std::atomic_thread_fence(std::memory_order_acq_rel);
+		m_gpu_line_current_ranges[0].begin.store(vaddr, std::memory_order_relaxed);
+		m_gpu_line_current_ranges[0].end.store(end, std::memory_order_relaxed);
+		m_gpu_line_current_min.store(vaddr, std::memory_order_relaxed);
+		m_gpu_line_current_max.store(end, std::memory_order_relaxed);
+		m_gpu_line_current_range_limit.store(1, std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_release);
+		m_gpu_line_gen.fetch_add(1, std::memory_order_release);
+		return true;
+	}
+	for (size_t i = 0; i < limit; i++) {
+		const auto& range = m_gpu_line_current_ranges[i];
+		const auto  re    = range.end.load(std::memory_order_relaxed);
 		if (re != 0 && range.begin.load(std::memory_order_relaxed) <= vaddr && end <= re) {
 			return true;
 		}
 	}
-	for (auto& range: m_gpu_line_current_ranges) {
+	const auto widen_bounds = [&]() noexcept {
+		if (vaddr < m_gpu_line_current_min.load(std::memory_order_relaxed)) {
+			m_gpu_line_current_min.store(vaddr, std::memory_order_release);
+		}
+		if (end > m_gpu_line_current_max.load(std::memory_order_relaxed)) {
+			m_gpu_line_current_max.store(end, std::memory_order_release);
+		}
+	};
+	for (size_t i = 0; i < limit; i++) {
+		auto& range = m_gpu_line_current_ranges[i];
 		if (range.end.load(std::memory_order_relaxed) == 0) {
+			widen_bounds();
 			range.begin.store(vaddr, std::memory_order_release);
 			range.end.store(end, std::memory_order_release);
 			return true;
 		}
+	}
+	if (limit < GpuLineRanges) {
+		widen_bounds();
+		auto& range = m_gpu_line_current_ranges[limit];
+		range.begin.store(vaddr, std::memory_order_release);
+		range.end.store(end, std::memory_order_release);
+		m_gpu_line_current_range_limit.store(static_cast<uint32_t>(limit + 1), std::memory_order_release);
+		return true;
 	}
 	GpuLineRange* freed = nullptr;
 	for (auto& range: m_gpu_line_current_ranges) {
@@ -5635,6 +5714,21 @@ bool BufferCache::InsertCurrentGpuLineRangeLocked(uint64_t vaddr, uint64_t end) 
 		std::atomic_thread_fence(std::memory_order_acq_rel);
 		freed->begin.store(vaddr, std::memory_order_relaxed);
 		freed->end.store(end, std::memory_order_relaxed);
+		uint64_t new_min   = UINT64_MAX;
+		uint64_t new_max   = 0;
+		size_t   new_limit = 0;
+		for (size_t i = 0; i < GpuLineRanges; i++) {
+			const auto re = m_gpu_line_current_ranges[i].end.load(std::memory_order_relaxed);
+			if (re != 0) {
+				const auto rb = m_gpu_line_current_ranges[i].begin.load(std::memory_order_relaxed);
+				new_min       = std::min(new_min, rb);
+				new_max       = std::max(new_max, re);
+				new_limit     = i + 1;
+			}
+		}
+		m_gpu_line_current_min.store(new_min, std::memory_order_relaxed);
+		m_gpu_line_current_max.store(new_max, std::memory_order_relaxed);
+		m_gpu_line_current_range_limit.store(static_cast<uint32_t>(new_limit), std::memory_order_relaxed);
 		std::atomic_thread_fence(std::memory_order_release);
 		m_gpu_line_gen.fetch_add(1, std::memory_order_release);
 		return true;
@@ -5669,6 +5763,9 @@ bool BufferCache::InsertCurrentGpuLineRangeLocked(uint64_t vaddr, uint64_t end) 
 	for (size_t i = merged; i < GpuLineRanges; i++) {
 		m_gpu_line_current_ranges[i].end.store(0, std::memory_order_relaxed);
 	}
+	m_gpu_line_current_min.store(merged > 0 ? spans[0].first : UINT64_MAX, std::memory_order_relaxed);
+	m_gpu_line_current_max.store(merged > 0 ? spans[merged - 1].second : 0, std::memory_order_relaxed);
+	m_gpu_line_current_range_limit.store(static_cast<uint32_t>(merged), std::memory_order_relaxed);
 	std::atomic_thread_fence(std::memory_order_release);
 	m_gpu_line_gen.fetch_add(1, std::memory_order_release);
 	return true;
@@ -5818,22 +5915,28 @@ void BufferCache::NoteGpuLines(uint64_t vaddr, uint64_t size) noexcept {
 			g_readback_stats.line_overflow.store(true, std::memory_order_relaxed);
 		}
 		if (!m_gpu_line_ever_overflow.load(std::memory_order_relaxed)) {
-			bool kept = false;
-			for (auto& range: m_gpu_line_ever_ranges) {
-				if (range.begin.load(std::memory_order_relaxed) <= vaddr && end <= range.end.load(std::memory_order_relaxed)) {
+			const size_t ever_count = m_gpu_line_ever_range_count.load(std::memory_order_relaxed);
+			bool         kept       = false;
+			for (size_t i = 0; i < ever_count; i++) {
+				const auto& range = m_gpu_line_ever_ranges[i];
+				if (range.begin.load(std::memory_order_relaxed) <= vaddr &&
+				    end <= range.end.load(std::memory_order_relaxed)) {
 					kept = true;
 					break;
 				}
 			}
-			for (auto& range: m_gpu_line_ever_ranges) {
-				if (kept) {
-					break;
+			if (!kept && ever_count < GpuLineRanges) {
+				auto& range = m_gpu_line_ever_ranges[ever_count];
+				range.begin.store(vaddr, std::memory_order_relaxed);
+				range.end.store(end, std::memory_order_release);
+				if (vaddr < m_gpu_line_ever_min.load(std::memory_order_relaxed)) {
+					m_gpu_line_ever_min.store(vaddr, std::memory_order_release);
 				}
-				if (range.end.load(std::memory_order_relaxed) == 0) {
-					range.begin.store(vaddr, std::memory_order_release);
-					range.end.store(end, std::memory_order_release);
-					kept = true;
+				if (end > m_gpu_line_ever_max.load(std::memory_order_relaxed)) {
+					m_gpu_line_ever_max.store(end, std::memory_order_release);
 				}
+				m_gpu_line_ever_range_count.store(static_cast<uint32_t>(ever_count + 1), std::memory_order_release);
+				kept = true;
 			}
 			if (!kept) {
 				m_gpu_line_ever_overflow.store(true, std::memory_order_release);
@@ -5872,40 +5975,53 @@ void BufferCache::ForgetCurrentGpuLines(uint64_t vaddr, uint64_t size) noexcept 
 		}
 	}
 	constexpr uint64_t MaxDemoteDirtyPages = 4096;
-	for (auto& range: m_gpu_line_current_ranges) {
-		const auto range_end   = range.end.load(std::memory_order_relaxed);
-		const auto range_begin = range.begin.load(std::memory_order_relaxed);
-		if (range_end == 0 || vaddr >= range_end || range_begin >= end) {
-			continue;
-		}
-		if (!m_gpu_modified_ranges.Intersects(range_begin, range_end - range_begin)) {
-			range.end.store(0, std::memory_order_release);
-			continue;
-		}
-		uint64_t                                   dirty_pages = 0;
-		std::vector<std::pair<uint64_t, uint64_t>> subranges;
-		m_gpu_modified_ranges.ForEachInRange(range_begin, range_end - range_begin, [&](uint64_t from, uint64_t to) {
-			if (dirty_pages > MaxDemoteDirtyPages) {
-				return;
+	const size_t       range_limit         = m_gpu_line_current_range_limit.load(std::memory_order_relaxed);
+	if (range_limit != 0 &&
+	    end > m_gpu_line_current_min.load(std::memory_order_relaxed) &&
+	    vaddr < m_gpu_line_current_max.load(std::memory_order_relaxed)) {
+		for (size_t i = 0; i < range_limit; i++) {
+			auto&      range       = m_gpu_line_current_ranges[i];
+			const auto range_end   = range.end.load(std::memory_order_relaxed);
+			const auto range_begin = range.begin.load(std::memory_order_relaxed);
+			if (range_end == 0 || vaddr >= range_end || range_begin >= end) {
+				continue;
 			}
-			const auto p0 = from >> GpuLinePageBits;
-			const auto p1 = (to - 1) >> GpuLinePageBits;
-			dirty_pages += p1 - p0 + 1;
+			if (!m_gpu_modified_ranges.Intersects(range_begin, range_end - range_begin)) {
+				range.end.store(0, std::memory_order_release);
+				continue;
+			}
+			uint64_t                                   dirty_pages = 0;
+			std::vector<std::pair<uint64_t, uint64_t>> subranges;
+			m_gpu_modified_ranges.ForEachInRange(range_begin, range_end - range_begin, [&](uint64_t from, uint64_t to) {
+				if (dirty_pages > MaxDemoteDirtyPages) {
+					return;
+				}
+				const auto p0 = from >> GpuLinePageBits;
+				const auto p1 = (to - 1) >> GpuLinePageBits;
+				dirty_pages += p1 - p0 + 1;
+				if (dirty_pages <= MaxDemoteDirtyPages) {
+					subranges.emplace_back(from, to);
+				}
+			});
 			if (dirty_pages <= MaxDemoteDirtyPages) {
-				subranges.emplace_back(from, to);
-			}
-		});
-		if (dirty_pages <= MaxDemoteDirtyPages) {
-			bool demoted = true;
-			for (const auto& [from, to]: subranges) {
-				if (!TryNoteCurrentGpuLines(from, to - from)) {
-					demoted = false;
-					break;
+				bool demoted = true;
+				for (const auto& [from, to]: subranges) {
+					if (!TryNoteCurrentGpuLines(from, to - from)) {
+						demoted = false;
+						break;
+					}
+				}
+				if (demoted) {
+					range.end.store(0, std::memory_order_release);
 				}
 			}
-			if (demoted) {
-				range.end.store(0, std::memory_order_release);
-			}
+		}
+		size_t new_limit = range_limit;
+		while (new_limit > 0 && m_gpu_line_current_ranges[new_limit - 1].end.load(std::memory_order_relaxed) == 0) {
+			new_limit--;
+		}
+		if (new_limit != range_limit) {
+			m_gpu_line_current_range_limit.store(static_cast<uint32_t>(new_limit), std::memory_order_release);
 		}
 	}
 	const auto first = vaddr >> GpuLinePageBits;
@@ -5994,11 +6110,23 @@ bool BufferCache::GpuLinesClean(uint64_t vaddr, uint64_t size, bool ever) const 
 	if (overflow.load(std::memory_order_acquire)) {
 		return false;
 	}
-	const auto end = vaddr + size;
-	for (const auto& range: ever ? m_gpu_line_ever_ranges : m_gpu_line_current_ranges) {
-		const auto range_end = range.end.load(std::memory_order_acquire);
-		if (range_end != 0 && vaddr < range_end && range.begin.load(std::memory_order_acquire) < end) {
-			return false;
+	const auto   end   = vaddr + size;
+	const size_t limit = (ever ? m_gpu_line_ever_range_count : m_gpu_line_current_range_limit)
+	                         .load(std::memory_order_acquire);
+	if (limit != 0) {
+		const auto min_begin = (ever ? m_gpu_line_ever_min : m_gpu_line_current_min)
+		                           .load(std::memory_order_acquire);
+		const auto max_end = (ever ? m_gpu_line_ever_max : m_gpu_line_current_max)
+		                         .load(std::memory_order_acquire);
+		if (end > min_begin && vaddr < max_end) {
+			const auto& ranges = ever ? m_gpu_line_ever_ranges : m_gpu_line_current_ranges;
+			for (size_t i = 0; i < limit; i++) {
+				const auto range_end = ranges[i].end.load(std::memory_order_acquire);
+				if (range_end != 0 && vaddr < range_end &&
+				    ranges[i].begin.load(std::memory_order_acquire) < end) {
+					return false;
+				}
+			}
 		}
 	}
 	const auto first = vaddr >> GpuLinePageBits;

@@ -215,6 +215,7 @@ struct RenderExecutor::TableFlatStage {
 	std::vector<Operand>  image_words;
 	std::vector<uint32_t> image_counts;
 	std::vector<Operand>  buffer_words;
+	std::vector<Operand>  heap_words;
 	std::vector<uint32_t> constants;
 	uint32_t              user_words = 0;
 };
@@ -252,7 +253,7 @@ struct RenderExecutor::TablePair {
 	struct PackedStage {
 		std::span<const PackedRun>    runs;
 		std::span<const PackedEvalOp> eval_ops;
-		std::span<const uint16_t>     level_ends, image_words, buffer_words;
+		std::span<const uint16_t>     level_ends, image_words, buffer_words, heap_words;
 		std::span<const uint8_t>      image_counts;
 		std::span<const uint32_t>     constants;
 		uint32_t                      user_words = 0;
@@ -295,6 +296,7 @@ struct RenderExecutor::TablePair {
 	uint64_t scout_version = 0;
 	std::array<std::vector<ShaderRecompiler::IR::ImageResource>, 2> heap_profiles;
 	std::array<std::vector<std::vector<uint32_t>>, 2>               heap_fixed_kinds;
+	std::array<std::vector<std::vector<uint32_t>>, 2>               heap_samplers;
 	bool                                                            uses_image_heap = false;
 };
 
@@ -318,8 +320,15 @@ struct RenderExecutor::TableXpr {
 	TableWords                           words;
 	std::vector<uint32_t>                lod_stats;
 	std::vector<uint64_t>                addresses;
-	std::array<uint64_t, 256> mapped {};
-	uint64_t                  mapping_epoch = UINT64_MAX;
+	std::array<uint64_t, 2048> mapped {};
+	uint64_t                   mapping_epoch = UINT64_MAX;
+	struct BlockUploadCache {
+		uint64_t              tick   = UINT64_MAX;
+		uint64_t              lap    = UINT64_MAX;
+		vk::DeviceAddress     device = 0;
+		std::vector<uint32_t> words;
+	};
+	std::array<BlockUploadCache, 2> block_upload;
 	Pair*                     last_pair    = nullptr;
 	size_t                    last_variant = 0;
 	const NativeXprDrawState* last_state   = nullptr;
@@ -364,7 +373,7 @@ struct RenderExecutor::TableXpr {
 	static constexpr size_t           ResolvedEntries = 65536;
 	std::unique_ptr<ResolvedBuffer[]> resolved = std::make_unique<ResolvedBuffer[]>(ResolvedEntries);
 	struct RingCopy {
-		uint64_t          address = 0, size = 0, observation = 0, tick = 0, cpu_epoch = 0;
+		uint64_t          address = 0, size = 0, observation = 0, tick = 0, lap = 0, cpu_epoch = 0;
 		vk::DeviceAddress device = 0;
 	};
 	static constexpr size_t           RingCopies = 4096;
@@ -394,7 +403,12 @@ struct RenderExecutor::TableXpr {
 	};
 	static constexpr size_t                        PassSyncedEntries = 32;
 	std::array<PassSyncedRange, PassSyncedEntries> pass_synced {};
-	size_t                                         pass_synced_next = 0;
+	size_t                                         pass_synced_next         = 0;
+	uint64_t                                       pass_synced_epoch        = UINT64_MAX;
+	uint64_t                                       pass_synced_registration = UINT64_MAX;
+	uint64_t                                       pass_synced_gpu_gen      = UINT64_MAX;
+	uint64_t                                       pass_synced_mapping      = UINT64_MAX;
+	size_t                                         pass_synced_count        = 0;
 	struct PendingPassRange {
 		uint64_t begin = 0;
 		uint64_t end   = 0;
@@ -403,12 +417,16 @@ struct RenderExecutor::TableXpr {
 	std::vector<PendingPassRange> pending_pass_synced;
 	[[nodiscard]] Buffer* FindPassSynced(uint64_t address, uint64_t size, uint64_t pass_epoch, uint64_t registration,
 	                                     uint64_t gpu_gen, uint64_t mapping_epoch,
-	                                     const BufferCache& buffer_cache) const noexcept {
+	                                     const Buffer* cur_mirror) const noexcept {
+		if (pass_synced_count == 0 || cur_mirror == nullptr || pass_synced_epoch != pass_epoch ||
+		    pass_synced_registration != registration || pass_synced_gpu_gen != gpu_gen ||
+		    pass_synced_mapping != mapping_epoch) {
+			return nullptr;
+		}
 		const uint64_t end = address + size;
-		for (const auto& entry: pass_synced) {
-			if (entry.pass_epoch == pass_epoch && entry.registration == registration && entry.gpu_gen == gpu_gen &&
-			    entry.mapping_epoch == mapping_epoch && entry.owner != nullptr && address >= entry.begin &&
-			    end <= entry.end && buffer_cache.InMirror(entry.owner)) {
+		for (size_t i = 0; i < pass_synced_count; ++i) {
+			const auto& entry = pass_synced[i];
+			if (entry.owner == cur_mirror && address >= entry.begin && end <= entry.end) {
 				return entry.owner;
 			}
 		}
@@ -417,9 +435,18 @@ struct RenderExecutor::TableXpr {
 	void RecordPassSynced(uint64_t begin, uint64_t end, uint64_t pass_epoch, uint64_t registration, uint64_t gpu_gen,
 	                      uint64_t mapping_epoch, Buffer* owner) noexcept {
 		if (owner == nullptr || end <= begin) return;
-		for (auto& entry: pass_synced) {
-			if (entry.pass_epoch == pass_epoch && entry.registration == registration && entry.gpu_gen == gpu_gen &&
-			    entry.mapping_epoch == mapping_epoch && entry.owner == owner) {
+		if (pass_synced_epoch != pass_epoch || pass_synced_registration != registration ||
+		    pass_synced_gpu_gen != gpu_gen || pass_synced_mapping != mapping_epoch) {
+			pass_synced_epoch        = pass_epoch;
+			pass_synced_registration = registration;
+			pass_synced_gpu_gen      = gpu_gen;
+			pass_synced_mapping      = mapping_epoch;
+			pass_synced_count        = 0;
+			pass_synced_next         = 0;
+		}
+		for (size_t i = 0; i < pass_synced_count; ++i) {
+			auto& entry = pass_synced[i];
+			if (entry.owner == owner) {
 				if (begin >= entry.begin && end <= entry.end) return;
 				if (begin <= entry.begin && end >= entry.end) {
 					entry.begin = begin;
@@ -430,9 +457,11 @@ struct RenderExecutor::TableXpr {
 		}
 		pass_synced[pass_synced_next] = {begin, end, pass_epoch, registration, gpu_gen, mapping_epoch, owner};
 		pass_synced_next              = (pass_synced_next + 1u) % PassSyncedEntries;
+		if (pass_synced_count < PassSyncedEntries) ++pass_synced_count;
 	}
 	std::array<std::vector<uint32_t>, 2> blocks;
 	std::array<std::vector<uint32_t>, 2> evals;
+	std::array<std::vector<uint32_t>, 2> heap_words;
 	std::array<ShaderRecompiler::IR::ResourceSnapshot, 2> snapshots;
 	std::array<ShaderStageRuntime, 2>                     runtimes;
 	std::array<PreparedBindings, 2>                       prepared;
@@ -453,6 +482,8 @@ struct RenderExecutor::TableXpr {
 	uint64_t                     ring_epoch = 1;
 	uint64_t                     ring_window = UINT64_MAX;
 	uint64_t                     ring_gpu_gen = UINT64_MAX;
+	uint64_t                     ring_tick = UINT64_MAX;
+	uint64_t                     ring_lap = UINT64_MAX;
 };
 void RenderExecutor::TableMemoRetired() {
 	if (m_table_xpr) ++m_table_xpr->memo_epoch;
@@ -1136,6 +1167,49 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 	bool has_unsettled_dcc = false;
 	if (!full)
 		for (const auto& dep: set.images) textures.m_slot_images.prefetch(dep.id);
+	if (!full && !set.images.empty()) {
+		bool all_held = true;
+		for (const auto& dep: set.images) {
+			auto* image = textures.m_slot_images.try_get(dep.id);
+			if (image == nullptr || image->serial != dep.serial) return false;
+			const bool is_depth = dep.desc.info.IsDepth() || image->info.IsDepth();
+			const bool meta_ok  = dep.target ||
+			                     (is_depth
+			                          ? !image->is_depth_copy && !image->is_stencil_copy &&
+			                                !image->HasPendingHtileClear() &&
+			                                (dep.desc.info.metadata.kind != ImageMetadataKind::Htile ||
+			                                 !textures.IsMetaCleared(dep.desc.info.metadata.range.address,
+			                                                         dep.desc.view_info.base_layer,
+			                                                         dep.desc.view_info.layer_count))
+			                          : (dep.desc.info.metadata.kind != ImageMetadataKind::Dcc &&
+			                             dep.desc.info.metadata.kind != ImageMetadataKind::Cmask) ||
+			                                dep.clear_memo == textures.ColorClearEpoch());
+			if (!dep.proven || !meta_ok || TableValidity(*image) != dep.validity ||
+			    (moved && textures.RegistrationsSince(dep.desc.info.data.address, dep.desc.info.data.size,
+			                                          set.resolution_epoch))) {
+				all_held = false;
+				break;
+			}
+		}
+		if (all_held) {
+			{
+				Common::ScopedLock lock {textures.m_lock};
+				for (auto& dep: set.images) {
+					auto* live = textures.m_slot_images.try_get(dep.id);
+					if (live == nullptr || live->serial != dep.serial || !live->registered) return false;
+					dep.materialized_draw = 0;
+					textures.TouchImage(*live);
+				}
+			}
+			set.ValidatedFrame(Role()) = frame;
+			if (Role() == 0)
+				std::atomic_ref<uint64_t>(set.resolution_epoch).store(resolution, std::memory_order_relaxed);
+			else
+				set.ResolutionEpoch(Role()) = resolution;
+			if (own) set.has_unsettled_dcc.store(false, std::memory_order_relaxed);
+			return true;
+		}
+	}
 	for (auto& dep: set.images) {
 		auto* image = textures.m_slot_images.try_get(dep.id);
 		if (image == nullptr || image->serial != dep.serial) return false;
@@ -1361,7 +1435,7 @@ bool RenderExecutor::TableEvaluate(TablePair& pair, std::array<std::span<const u
 		const auto address = ((low | high << 32u) & 0x0000fffffffffffcull) + (offset & ~3u) +
 		                     static_cast<uint64_t>(int64_t {immediate});
 		for (auto page = address >> 14u; page <= (address + count * 4ull - 1) >> 14u; ++page) {
-			auto& seen = table.mapped[page & 255u];
+			auto& seen = table.mapped[page & 2047u];
 			if (seen == page) continue;
 			if (!Libs::LibKernel::Memory::IsFullyMapped(page << 14u, 16384)) return false;
 			seen = page;
@@ -1611,6 +1685,43 @@ void RenderExecutor::TableGather(const TablePair& pair, std::array<std::span<con
 			__builtin_prefetch(entry);
 		}
 		if (memo_hits != 0) LiveCounters::Add(LiveCounters::TableGatherMemoHits, memo_hits);
+		auto& heap_words = table.heap_words[st];
+#if 0
+		if (!plan.heap_images.empty()) {
+			if (flat && !form.heap_words.empty()) {
+				heap_words.resize(form.heap_words.size());
+				for (size_t i = 0; i < form.heap_words.size(); ++i) {
+					const auto operand = form.heap_words[i];
+					heap_words[i]      = bases[operand >> 14u][operand & 0x3fffu];
+				}
+			} else {
+				heap_words.clear();
+				for (size_t h = 0; h < plan.heap_images.size(); ++h) {
+					const auto& heap = plan.heap_images[h];
+					const auto  eval_one = [&](const ShaderRecompiler::IR::TablePlan::Operand& operand) -> uint32_t {
+						return operand.kind == Kind::Immediate ? operand.value
+						       : operand.kind == Kind::Slot    ? block[operand.value]
+						       : operand.kind == Kind::Eval    ? table.evals[st][operand.value]
+						       : TableCodeOperand(operand)     ? TableCodeWord(operand, st == 0 ? pair.vs : pair.ps)
+						       : operand.value - program.user_data_base < user_data[st].size()
+						           ? user_data[st][operand.value - program.user_data_base]
+						           : 0u;
+					};
+					for (uint32_t w = 0; w < heap.table_word_count; ++w)
+						heap_words.push_back(eval_one(heap.table_words[w]));
+					const auto& root = program.info.images[heap.image_index];
+					if (root.paired_view == ShaderRecompiler::IR::ImageResource::NoIndirectImage) {
+						for (const uint32_t sampler_index: pair.heap_samplers[st][h])
+							heap_words.push_back(eval_one(plan.samplers[sampler_index].words[0]));
+					}
+				}
+			}
+		} else {
+			heap_words.clear();
+		}
+#else
+		heap_words.clear();
+#endif
 	}
 	table.gathered = &pair;
 }
@@ -1711,15 +1822,22 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 	if (pass_sync_track) table.pending_pass_synced.clear();
 	++table.region_clean_seq;
 	const auto sync_ring_epoch = [&]() {
-		const auto cur_window = DrawWindow();
+		const auto cur_window  = DrawWindow();
 		const auto cur_gpu_gen = buffer_cache.GpuWriteGeneration();
-		if (table.ring_window != cur_window || table.ring_gpu_gen != cur_gpu_gen) {
-			table.ring_window = cur_window;
+		const auto cur_tick    = m_context.GetCommandScheduler().CurrentTick();
+		const auto cur_lap     = upload.Lap();
+		if (table.ring_window != cur_window || table.ring_gpu_gen != cur_gpu_gen ||
+		    table.ring_tick != cur_tick || table.ring_lap != cur_lap) {
+			table.ring_window  = cur_window;
 			table.ring_gpu_gen = cur_gpu_gen;
+			table.ring_tick    = cur_tick;
+			table.ring_lap     = cur_lap;
 			++table.ring_epoch;
 		}
 	};
 	sync_ring_epoch();
+	uint64_t cur_gpu_gen = table.ring_gpu_gen;
+	Buffer*  cur_mirror  = buffer_cache.MirrorBuffer();
 	const auto region_still_clean = [&](uint64_t address, uint64_t size, uint64_t held_global) -> bool {
 		if (held_global == 0u) return false;
 		const uint64_t region = address / TRACKER_REGION_SIZE;
@@ -1743,6 +1861,44 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 	auto* const host_copies    = spec == nullptr && upload.IsCoherent() && GuestGpu::IsGpuThread()
 	                                 ? m_context.GetCommandScheduler().HostCopies()
 	                                 : nullptr;
+	const auto upload_stage_block = [&](uint32_t s, bool allow_dedup) -> bool {
+		const auto& stage_block = table.blocks[s];
+		const auto  bytes       = stage_block.size() * sizeof(uint32_t);
+		const bool  dedup       = spec == nullptr && Role() == 0;
+		const auto  cur_tick    = dedup ? m_context.GetCommandScheduler().CurrentTick() : 0u;
+		const auto  cur_lap     = dedup ? upload.Lap() : 0u;
+		auto&       cached      = table.block_upload[s];
+		if (dedup && allow_dedup && cached.tick == cur_tick && cached.lap == cur_lap &&
+		    cached.words.size() == stage_block.size() &&
+		    std::memcmp(cached.words.data(), stage_block.data(), bytes) == 0) {
+			blocks[s] = cached.device;
+			return true;
+		}
+		std::optional<uint64_t> copied;
+		if (host_copies != nullptr) {
+			if (auto [mapped, offset] = upload.Map(bytes, 16); mapped != nullptr) {
+				host_copies->CopyInline(mapped, stage_block.data(), bytes);
+				upload.Commit();
+				copied = offset;
+			}
+		} else {
+			copied = spec == nullptr ? std::optional<uint64_t> {upload.Copy(stage_block.data(), bytes, 16)}
+			                         : upload.TryCopy(stage_block.data(), bytes, 16);
+		}
+		if (!copied) return false;
+		sync_ring_epoch();
+		blocks[s] = upload.BufferDeviceAddress() + *copied;
+		if (dedup) {
+			cached.tick   = m_context.GetCommandScheduler().CurrentTick();
+			cached.lap    = upload.Lap();
+			cached.device = blocks[s];
+			cached.words.assign(stage_block.begin(), stage_block.end());
+		}
+		return true;
+	};
+	bool     st0_has_block = false;
+	uint64_t st0_tick      = 0u;
+	uint64_t st0_lap       = 0u;
 	for (uint32_t st = 0; st < stages; ++st) {
 		const auto& program = *pair.programs[st];
 		const auto& plan    = program.table_plan;
@@ -1822,6 +1978,8 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 					region_epochs.fill({UINT64_MAX, 0});
 					++table.region_clean_seq;
 					sync_ring_epoch();
+					cur_gpu_gen = table.ring_gpu_gen;
+					cur_mirror  = buffer_cache.MirrorBuffer();
 					if (!buffer_cache.InMirror(owner))
 						return Spec::Refuse("blocks: written owner"), false;
 					if (formatted) textures.InvalidateMemoryFromGPU(address, size);
@@ -1881,8 +2039,8 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						if (epoch == 0 || epoch != held.cpu_epoch) {
 							if (pass_sync_read &&
 							    table.FindPassSynced(held.Address(), held.size, pass_epoch, registration,
-							                         buffer_cache.GpuWriteGeneration(), mapping_epoch,
-							                         buffer_cache) != nullptr) {
+							                         cur_gpu_gen, mapping_epoch,
+							                         cur_mirror) != nullptr) {
 								bypassed_pass_sync = true;
 							} else {
 								LiveCensus::Scope reprove(LiveCensus::DrawPhase, 0x7ab1e, 6);
@@ -1895,12 +2053,11 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 					}
 				}
 				if (current && !bypassed_pass_sync && pass_sync_track && held.size > uint64_t {64} * 1024u) {
-					if (auto* const mirror = buffer_cache.MirrorBuffer();
-					    mirror != nullptr &&
+					if (cur_mirror != nullptr &&
 					    table.FindPassSynced(held.Address(), held.size, pass_epoch, registration,
-					                         buffer_cache.GpuWriteGeneration(), mapping_epoch,
-					                         buffer_cache) == nullptr) {
-						table.pending_pass_synced.push_back({held.Address(), held.Address() + held.size, mirror});
+					                         cur_gpu_gen, mapping_epoch,
+					                         cur_mirror) == nullptr) {
+						table.pending_pass_synced.push_back({held.Address(), held.Address() + held.size, cur_mirror});
 					}
 				}
 			}
@@ -1920,7 +2077,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 					if (auto* const pass_synced_owner =
 					        pass_sync_read
 					            ? table.FindPassSynced(address, size, pass_epoch, registration,
-					                                   buffer_cache.GpuWriteGeneration(), mapping_epoch, buffer_cache)
+					                                   cur_gpu_gen, mapping_epoch, cur_mirror)
 					            : nullptr;
 					    pass_synced_owner != nullptr) {
 						fresh.cpu_epoch        = 0u;
@@ -1939,11 +2096,13 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 							                         : nullptr;
 							const auto observation = DrawWindow();
 							const auto tick        = m_context.GetCommandScheduler().CurrentTick();
+							const auto lap         = upload.Lap();
 							const auto cpu         = spec == nullptr ? mirror_cpu_epoch(address, size)
 							                                         : buffer_cache.CpuModificationEpoch(address, size);
 							vk::DeviceAddress device = 0;
 							if (shared != nullptr && cpu != 0 && shared->address == address && shared->size == size &&
-							    shared->observation == observation && shared->tick == tick && shared->cpu_epoch == cpu) {
+							    shared->observation == observation && shared->tick == tick && shared->lap == lap &&
+							    shared->cpu_epoch == cpu) {
 								device = shared->device;
 								LiveCounters::Add(LiveCounters::TableRingShared);
 								LiveCounters::Add(LiveCounters::TableRingSharedBytes, size);
@@ -1959,6 +2118,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 								if (!copied) copied = Libs::LibKernel::Memory::TryReadBacking(address, mapped, size);
 								if (copied) {
 									upload.Commit();
+									sync_ring_epoch();
 									if (spec != nullptr) spec->NoteCleanRead(address, size);
 									device = upload.BufferDeviceAddress() + offset;
 									LiveCounters::Add(LiveCounters::TableRingCopies);
@@ -1968,6 +2128,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 										           .size        = size,
 										           .observation = observation,
 										           .tick        = tick,
+										           .lap         = upload.Lap(),
 										           .cpu_epoch   = cpu,
 										           .device      = device};
 								}
@@ -1998,6 +2159,8 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						region_epochs.fill({UINT64_MAX, 0});
 						++table.region_clean_seq;
 						sync_ring_epoch();
+						cur_gpu_gen = table.ring_gpu_gen;
+						cur_mirror  = buffer_cache.MirrorBuffer();
 						const bool still_cpu_modified = buffer_cache.IsRegionCpuModified(address, size);
 						if (!buffer_cache.InMirror(owner) || (spec != nullptr && still_cpu_modified))
 							return Spec::Refuse(owner == nullptr ? "blocks: read no owner"
@@ -2029,27 +2192,19 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			block[plan.BufferDword(i) + 4] = stride;
 		}
 #if 0
-		for (size_t h = 0; h < 0u; ++h) {
+		size_t heap_word_at = 0;
+		for (size_t h = 0; h < plan.heap_images.size(); ++h) {
 			const auto& heap = plan.heap_images[h];
-			const auto  eval_word = [&](const ShaderRecompiler::IR::TablePlan::Operand& operand) -> uint32_t {
-				if (operand.kind == Kind::Immediate) return operand.value;
-				if (operand.kind == Kind::Slot) return block[operand.value];
-				if (operand.kind == Kind::Eval) return table.evals[st][operand.value];
-				if (TableCodeOperand(operand)) return TableCodeWord(operand, st == 0 ? pair.vs : pair.ps);
-				const auto index = operand.value - program.user_data_base;
-				return index < user_data[st].size() ? user_data[st][index] : 0u;
-			};
 			std::array<uint32_t, 4> tw {};
-			for (uint32_t w = 0; w < heap.table_word_count; ++w) tw[w] = eval_word(heap.table_words[w]);
+			for (uint32_t w = 0; w < heap.table_word_count; ++w) tw[w] = table.heap_words[st][heap_word_at++];
 			const auto& root = program.info.images[heap.image_index];
-			const bool  skip_degamma =
-			    root.paired_view != ShaderRecompiler::IR::ImageResource::NoIndirectImage
-			        ? root.skip_degamma
-			        : std::ranges::any_of(program.info.sampled_pairs, [&](const auto& sp) {
-				          return sp.image == heap.image_index && sp.sampler < plan.samplers.size() &&
-				                 plan.samplers[sp.sampler].count != 0u &&
-				                 (eval_word(plan.samplers[sp.sampler].words[0]) >> 31u) != 0u;
-			          });
+			bool skip_degamma = root.skip_degamma;
+			if (root.paired_view == ShaderRecompiler::IR::ImageResource::NoIndirectImage) {
+				skip_degamma = false;
+				for (size_t s = 0; s < pair.heap_samplers[st][h].size(); ++s) {
+					if ((table.heap_words[st][heap_word_at++] >> 31u) != 0u) skip_degamma = true;
+				}
+			}
 			ShaderRecompiler::IR::ImageResource        local_profile;
 			const ShaderRecompiler::IR::ImageResource* profile = &pair.heap_profiles[st][h];
 			if (skip_degamma != profile->skip_degamma) {
@@ -2150,23 +2305,24 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 			block[at + 1] = static_cast<uint32_t>(view.slots);
 			block[at + 2] = static_cast<uint32_t>(view.slots >> 32u);
 		}
+		if (!plan.heap_images.empty() && st + 1u < stages) {
+			sync_ring_epoch();
+			cur_gpu_gen = table.ring_gpu_gen;
+			cur_mirror  = buffer_cache.MirrorBuffer();
+		}
 #endif
 		if (plan.BlockDwords() != 0) {
-			const auto bytes = block.size() * sizeof(uint32_t);
-			std::optional<uint64_t> copied;
-			if (host_copies != nullptr) {
-				if (auto [mapped, offset] = upload.Map(bytes, 16); mapped != nullptr) {
-					host_copies->CopyInline(mapped, block.data(), bytes);
-					upload.Commit();
-					copied = offset;
-				}
-			} else {
-				copied = spec == nullptr ? std::optional<uint64_t> {upload.Copy(block.data(), bytes, 16)}
-				                         : upload.TryCopy(block.data(), bytes, 16);
+			if (!upload_stage_block(st, true)) return Spec::Refuse("table: upload ring busy"), false;
+			if (st == 0u) {
+				st0_has_block = true;
+				st0_tick      = m_context.GetCommandScheduler().CurrentTick();
+				st0_lap       = upload.Lap();
 			}
-			if (!copied) return Spec::Refuse("table: upload ring busy"), false;
-			blocks[st] = upload.BufferDeviceAddress() + *copied;
 		}
+	}
+	if (stages > 1u && st0_has_block &&
+	    (upload.Lap() != st0_lap || m_context.GetCommandScheduler().CurrentTick() != st0_tick)) {
+		if (!upload_stage_block(0u, false)) return Spec::Refuse("table: upload ring busy"), false;
 	}
 	return true;
 }
@@ -2247,7 +2403,7 @@ bool RenderExecutor::TableTransit(const TableImageSet& set, CommandRecorder vk_b
 
 template <typename Pair>
 static void TableScoutPublish(Pair& pair) {
-	if (!Scout::Running() || pair.programs[0] == nullptr || pair.uses_image_heap) return;
+	if (!Scout::Running() || pair.programs[0] == nullptr) return;
 	auto view    = std::make_unique<Scout::View>();
 	view->key    = {pair.vs, pair.ps, static_cast<uint32_t>(pair.start_instance)};
 	view->stages = pair.programs[1] != nullptr ? 2u : 1u;
@@ -2255,8 +2411,18 @@ static void TableScoutPublish(Pair& pair) {
 		const auto& program = *pair.programs[st];
 		const auto& plan    = program.table_plan;
 		const auto& form    = pair.packed[st];
+		size_t expected_heap_words = 0;
+#if 0
+		for (size_t h = 0; h < plan.heap_images.size(); ++h) {
+			expected_heap_words += plan.heap_images[h].table_word_count;
+			const auto& root = program.info.images[plan.heap_images[h].image_index];
+			if (root.paired_view == ShaderRecompiler::IR::ImageResource::NoIndirectImage)
+				expected_heap_words += pair.heap_samplers[st][h].size();
+		}
+#endif
 		if (!form.valid || form.runs.size() != pair.runs[st].size() || form.user_words > 32 ||
-		    form.buffer_words.size() != 4 * plan.buffers.size())
+		    form.buffer_words.size() != 4 * plan.buffers.size() ||
+		    form.heap_words.size() != expected_heap_words)
 			return;
 		auto& stage = view->stage[st];
 		for (const auto& run: form.runs) {
@@ -2283,6 +2449,7 @@ static void TableScoutPublish(Pair& pair) {
 		stage.level_ends.assign(form.level_ends.begin(), form.level_ends.end());
 		stage.image_words.assign(form.image_words.begin(), form.image_words.end());
 		stage.buffer_words.assign(form.buffer_words.begin(), form.buffer_words.end());
+		stage.heap_words.assign(form.heap_words.begin(), form.heap_words.end());
 		stage.image_counts.assign(form.image_counts.begin(), form.image_counts.end());
 		stage.constants.assign(form.constants.begin(), form.constants.end());
 		stage.user_words      = form.user_words;
@@ -2393,6 +2560,14 @@ static void TableScoutApply(Table& table, const Pair& pair, const Scout::Ticket&
 			entry = &table.resolved[in[4]];
 			__builtin_prefetch(entry);
 			in += 5;
+		}
+	}
+	for (uint32_t st = 0; st < stages; ++st) {
+		if (ticket.heap_words[st] != 0) {
+			table.heap_words[st].assign(in, in + ticket.heap_words[st]);
+			in += ticket.heap_words[st];
+		} else {
+			table.heap_words[st].clear();
 		}
 	}
 	table.gathered = &pair;
@@ -2552,7 +2727,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			if (auto* const synced = table.FindPassSynced(address, size, m_context.PassSyncEpoch(),
 			                                              buffer_cache.RegistrationEpoch(),
 			                                              buffer_cache.GpuWriteGeneration(), m_context.MappingEpoch(),
-			                                              buffer_cache);
+			                                              buffer_cache.MirrorBuffer());
 			    synced != nullptr) {
 				return {synced, synced->Offset(address)};
 			}
@@ -2602,6 +2777,13 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		upload_batch.emplace(buffer_cache);
 	}
 	TablePrepareBda(active, user_data);
+	auto&          scheduler       = m_context.GetCommandScheduler();
+	auto&          dynamic         = scheduler.GetDynamicState();
+	const uint64_t start_tick      = scheduler.CurrentTick();
+	const uint64_t start_gen       = dynamic.Generation();
+	const auto     command_changed = [&]() noexcept {
+		return scheduler.CurrentTick() != start_tick || dynamic.Generation() != start_gen;
+	};
 	const auto registration = buffer_cache.RegistrationEpoch();
 	if (!TableBlocks(active, user_data, blocks, &write_stages))
 		return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: blocks"), TableResult::Native;
@@ -2613,7 +2795,10 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	for (size_t first = 0; first < commands.size();) {
 		size_t count = 1;
 		while (first + count < commands.size() && commands[first + count] == commands[first] + count * stride) ++count;
-		const auto [owner, offset] = obtain(table.args, commands[first], count * stride, [] {});
+		const auto arg_bytes = count * stride;
+		const bool stream_args =
+		    !m_context.GetOcclusionQueries().MayPrepareRead(commands[first], arg_bytes);
+		const auto [owner, offset] = obtain(table.args, commands[first], arg_bytes, [] {}, stream_args);
 		if (owner == nullptr) return Spec::Refuse("table: arguments buffer"), TableResult::Native;
 		arguments[groups]   = {owner, offset};
 		group_sizes[groups] = static_cast<uint32_t>(count);
@@ -2621,7 +2806,6 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		first += count;
 	}
 	auto&      emit       = cache.emit;
-	auto&      dynamic    = m_context.GetCommandScheduler().GetDynamicState();
 	const bool indexed    = direct == nullptr || direct->indexed;
 	const bool same_index = !indexed || (emit.generation == dynamic.Generation() &&
 	                                     emit.index_base == index_base && emit.index_bytes == index_bytes &&
@@ -2640,14 +2824,17 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		if (indices.first == nullptr) return Spec::Refuse("table: index buffer"), TableResult::Native;
 	}
 	upload_batch.reset();
+	if (command_changed())
+		return LiveCounters::Add(LiveCounters::TableDrawNative),
+		       Spec::Refuse(scheduler.CurrentTick() != start_tick ? "table: tick flushed"
+		                                                          : "table: command state invalidated"),
+		       TableResult::Native;
 	if (buffer_cache.RegistrationEpoch() != registration)
 		return LiveCounters::Add(LiveCounters::TableRegistered), Spec::Refuse("table: buffers registered"), TableResult::Native;
 	if (spec_state != nullptr && spec_state->refused != nullptr) return TableResult::Native;
 	phase.reset();
 	phase.emplace(LiveCensus::DrawPhase, 0x7ab1e, 4);
 	if (buffer.IsInvalid()) return Spec::Refuse("table: buffer"), TableResult::Native;
-	auto       vk_buffer    = buffer.Handle();
-	const bool same_command = emit.generation == dynamic.Generation();
 	auto&      texture_cache = m_context.GetTextureCache();
 	struct TableTargetGuard {
 		TextureCache&           cache;
@@ -2671,7 +2858,13 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			}
 		}
 		m_context.GetImageHeap().Rebind(*this);
+		if (command_changed())
+			return LiveCounters::Add(LiveCounters::TableDrawNative),
+			       Spec::Refuse(scheduler.CurrentTick() != start_tick ? "table: tick flushed (rebind)"
+			                                                          : "table: command state invalidated (rebind)"),
+			       TableResult::Native;
 	}
+	const bool same_command  = emit.generation == dynamic.Generation();
 	const auto images_epoch  = texture_cache.ImagesEpoch();
 	const bool own           = spec_state == nullptr;
 	const bool read_after_write = set->read_after_write;
@@ -2685,10 +2878,10 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			    texture_cache.ColorClearEpoch() == settled_epoch_early) {
 				for (const auto& target: draw_state.targets) {
 					auto& image = texture_cache.GetImage(target.id);
-					image.Transit(target.layout, target.access, target.range, vk_buffer);
+					image.Transit(target.layout, target.access, target.range, buffer.Handle());
 				}
 			} else if (!own) {
-				if (!NativeXprEmitTargets(draw_state, vk_buffer))
+				if (!NativeXprEmitTargets(draw_state, buffer.Handle()))
 					return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: targets"),
 					       TableResult::Native;
 			} else {
@@ -2752,9 +2945,14 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 						}
 					}
 				}
+				if (command_changed())
+					return LiveCounters::Add(LiveCounters::TableDrawNative),
+					       Spec::Refuse(scheduler.CurrentTick() != start_tick ? "table: tick flushed (targets)"
+					                                                          : "table: command state invalidated (targets)"),
+					       TableResult::Native;
 				for (const auto& target: draw_state.targets) {
 					auto& image = texture_cache.GetImage(target.id);
-					image.Transit(target.layout, target.access, target.range, vk_buffer);
+					image.Transit(target.layout, target.access, target.range, buffer.Handle());
 				}
 			}
 		}
@@ -2762,7 +2960,7 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		const bool due_transit = !own || set->transit_epoch != post_images_epoch || set->transit_state != &draw_state ||
 		                         read_after_write;
 		if (due_transit) {
-			if (!TableTransit(*set, vk_buffer, &draw_state))
+			if (!TableTransit(*set, buffer.Handle(), &draw_state))
 				return LiveCounters::Add(LiveCounters::TableDrawNative), Spec::Refuse("table: transit"), TableResult::Native;
 		}
 		if (own) {
@@ -2783,11 +2981,17 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	}
 	if (write_stages && !buffer.HasPendingShaderWrites()) {
 		buffer.EndRendering();
-		ShaderWriteHazardBarrier(vk_buffer, write_stages);
+		ShaderWriteHazardBarrier(buffer.Handle(), write_stages);
 	}
 	if (variant.pipeline->uses_image_heap) {
 		m_context.GetImageHeap().Commit(buffer, vk::PipelineBindPoint::eGraphics, variant.pipeline->pipeline_layout);
 	}
+	if (command_changed())
+		return LiveCounters::Add(LiveCounters::TableDrawNative),
+		       Spec::Refuse(scheduler.CurrentTick() != start_tick ? "table: tick flushed (commit)"
+		                                                          : "table: command state invalidated (commit)"),
+		       TableResult::Native;
+	const auto vk_buffer = buffer.Handle();
 	if (htile_clear_target != nullptr) {
 		auto clear_view        = htile_clear_target->view;
 		clear_view.layer_count = std::min(clear_view.layer_count, draw_state.rendering.num_layers);
@@ -2929,6 +3133,7 @@ void RenderExecutor::TableRuns(TablePair& pair) {
 	for (uint32_t st = 0; st < 2; ++st) {
 		pair.heap_profiles[st].clear();
 		pair.heap_fixed_kinds[st].clear();
+		pair.heap_samplers[st].clear();
 		if (pair.programs[st] == nullptr) continue;
 		const auto&           program = *pair.programs[st];
 		const auto&           plan    = program.table_plan;
@@ -2937,6 +3142,7 @@ void RenderExecutor::TableRuns(TablePair& pair) {
 			pair.uses_image_heap = true;
 			pair.heap_profiles[st].reserve(plan.heap_images.size());
 			pair.heap_fixed_kinds[st].reserve(plan.heap_images.size());
+			pair.heap_samplers[st].reserve(plan.heap_images.size());
 			for (const auto& heap: plan.heap_images) {
 				const auto& root = program.info.images[heap.image_index];
 				pair.heap_profiles[st].push_back(
@@ -2946,6 +3152,16 @@ void RenderExecutor::TableRuns(TablePair& pair) {
 				for (size_t k = 1; k < root.indirect_resources.size(); ++k) {
 					const auto& child = program.info.images[root.indirect_resources[k]];
 					kinds.push_back(1u + static_cast<uint32_t>(child.numeric_class) * 2u + (child.cube ? 1u : 0u));
+				}
+				auto& samplers = pair.heap_samplers[st].emplace_back();
+				if (root.paired_view == ShaderRecompiler::IR::ImageResource::NoIndirectImage) {
+					for (const auto& sp: program.info.sampled_pairs) {
+						if (sp.image == heap.image_index && sp.sampler < plan.samplers.size() &&
+						    plan.samplers[sp.sampler].count != 0u &&
+						    std::ranges::find(samplers, sp.sampler) == samplers.end()) {
+							samplers.push_back(sp.sampler);
+						}
+					}
 				}
 			}
 		}
@@ -3017,6 +3233,18 @@ void RenderExecutor::TableRuns(TablePair& pair) {
 			for (uint32_t w = 0; w < descriptor.count; ++w) flat.image_words.push_back(flat_of(descriptor.words[w]));
 		for (const auto& words: plan.buffers)
 			for (const auto& word: words) flat.buffer_words.push_back(flat_of(word));
+#if 0
+		for (size_t h = 0; h < plan.heap_images.size(); ++h) {
+			const auto& heap = plan.heap_images[h];
+			for (uint32_t w = 0; w < heap.table_word_count; ++w)
+				flat.heap_words.push_back(flat_of(heap.table_words[w]));
+			const auto& root = program.info.images[heap.image_index];
+			if (root.paired_view == ShaderRecompiler::IR::ImageResource::NoIndirectImage) {
+				for (const uint32_t sampler_index: pair.heap_samplers[st][h])
+					flat.heap_words.push_back(flat_of(plan.samplers[sampler_index].words[0]));
+			}
+		}
+#endif
 	}
 	TablePack(pair, flat_forms);
 }
@@ -3032,13 +3260,14 @@ void RenderExecutor::TablePack(TablePair& pair, const std::array<TableFlatStage,
 		return static_cast<uint16_t>(from.base << 14u | (from.index & 0x3fffu));
 	};
 	const auto align = [](size_t at, size_t to) { return (at + to - 1) / to * to; };
-	std::array<std::array<size_t, 7>, 2> offsets {};
+	std::array<std::array<size_t, 8>, 2> offsets {};
 	size_t                               bytes = 0;
 	std::array<bool, 2>                  fits {};
 	for (uint32_t st = 0; st < 2; ++st) {
 		if (pair.programs[st] == nullptr) continue;
 		const auto& flat = flat_forms[st];
-		fits[st] = flat.runs.size() < 0x10000 && flat.image_words.size() < 0x10000 && flat.eval_ops.size() < 0x4000;
+		fits[st] = flat.runs.size() < 0x10000 && flat.image_words.size() < 0x10000 && flat.eval_ops.size() < 0x4000 &&
+		           flat.heap_words.size() < 0x10000;
 		for (const auto end: flat.level_ends) fits[st] = fits[st] && end < 0x10000;
 		for (const auto count: flat.image_counts) fits[st] = fits[st] && count < 0x100;
 		for (const auto& run: flat.runs) fits[st] = fits[st] && run.first < 0x10000 && run.count < 0x10000;
@@ -3056,6 +3285,8 @@ void RenderExecutor::TablePack(TablePair& pair, const std::array<TableFlatStage,
 		bytes += flat.image_words.size() * sizeof(uint16_t);
 		offsets[st][4] = bytes;
 		bytes += flat.buffer_words.size() * sizeof(uint16_t);
+		offsets[st][7] = bytes;
+		bytes += flat.heap_words.size() * sizeof(uint16_t);
 		offsets[st][5] = bytes;
 		bytes += flat.image_counts.size();
 	}
@@ -3097,6 +3328,8 @@ void RenderExecutor::TablePack(TablePair& pair, const std::array<TableFlatStage,
 		for (size_t i = 0; i < flat.image_words.size(); ++i) image_words[i] = operand(flat.image_words[i], operand_fits);
 		auto* buffer_words = reinterpret_cast<uint16_t*>(base + offsets[st][4]);
 		for (size_t i = 0; i < flat.buffer_words.size(); ++i) buffer_words[i] = operand(flat.buffer_words[i], operand_fits);
+		auto* heap_words = reinterpret_cast<uint16_t*>(base + offsets[st][7]);
+		for (size_t i = 0; i < flat.heap_words.size(); ++i) heap_words[i] = operand(flat.heap_words[i], operand_fits);
 		auto* image_counts = reinterpret_cast<uint8_t*>(base + offsets[st][5]);
 		for (size_t i = 0; i < flat.image_counts.size(); ++i) image_counts[i] = static_cast<uint8_t>(flat.image_counts[i]);
 		packed = {.runs         = {runs, flat.runs.size()},
@@ -3104,6 +3337,7 @@ void RenderExecutor::TablePack(TablePair& pair, const std::array<TableFlatStage,
 		          .level_ends   = {level_ends, flat.level_ends.size()},
 		          .image_words  = {image_words, flat.image_words.size()},
 		          .buffer_words = {buffer_words, flat.buffer_words.size()},
+		          .heap_words   = {heap_words, flat.heap_words.size()},
 		          .image_counts = {image_counts, flat.image_counts.size()},
 		          .constants    = {constants, flat.constants.size()},
 		          .user_words   = flat.user_words,

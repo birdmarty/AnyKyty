@@ -2729,7 +2729,7 @@ bool TextureCache::CanDownload(const Image& image) const {
 	       info.LinearSize() != 0;
 }
 
-void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_offset) {
+void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_offset, uint32_t dirty_mips) {
 	auto& destination = image.depth_id ? m_slot_images[image.depth_id] : image;
 	const auto& info        = image.info;
 	const auto  binding     = image.depth_id ? BindingType::DepthTarget : UploadBinding(image);
@@ -2758,15 +2758,31 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 			const auto copies = info.BufferCopies(0);
 			auto promoted = m_tiler.GetScratchBuffer(R8HostBytes(info.LinearSize()), linear.buffer);
 			ConvertR8Copies(m_tiler, linear, promoted, copies, TileManager::R8Direction::Promote);
-			const auto host_copies = R8HostCopies(copies);
-			destination.Upload(host_copies, promoted.buffer, promoted.offset, promoted.size);
-			Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes,
-			                           info.LinearSize());
+			auto host_copies = R8HostCopies(copies);
+			if (dirty_mips != UINT32_MAX) {
+				std::erase_if(host_copies, [&](const vk::BufferImageCopy& copy) {
+					return copy.imageSubresource.mipLevel < 32u &&
+					       (dirty_mips & (1u << copy.imageSubresource.mipLevel)) == 0u;
+				});
+			}
+			if (!host_copies.empty()) {
+				destination.Upload(host_copies, promoted.buffer, promoted.offset, promoted.size);
+				Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes,
+				                           info.LinearSize());
+			}
 			return;
 		}
-		const auto copies = info.BufferCopies(linear.offset);
-		destination.Upload(copies, linear.buffer, linear.offset, linear.size);
-		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
+		auto copies = info.BufferCopies(linear.offset);
+		if (dirty_mips != UINT32_MAX) {
+			std::erase_if(copies, [&](const vk::BufferImageCopy& copy) {
+				return copy.imageSubresource.mipLevel < 32u &&
+				       (dirty_mips & (1u << copy.imageSubresource.mipLevel)) == 0u;
+			});
+		}
+		if (!copies.empty()) {
+			destination.Upload(copies, linear.buffer, linear.offset, linear.size);
+			Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
+		}
 		return;
 	}
 
@@ -2875,7 +2891,10 @@ void TextureCache::InitializeImage(ImageId id) {
 		if (source == nullptr) {
 			EXIT("TextureCache: failed to obtain image upload source\n");
 		}
-		UploadImage(image, *source, source_offset);
+		const uint32_t dirty_mips = (!image.IsDefinitelyCpuDirty() && image.IsPartialBufferModified())
+		                                ? image.BufferModifiedMips()
+		                                : UINT32_MAX;
+		UploadImage(image, *source, source_offset, dirty_mips);
 		image.ClearBufferModified();
 		if (image.ConsumeGpuOverwrittenByCpu()) {
 			image.ClearGpuModified();
@@ -3741,7 +3760,8 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc, bool* se
 	return true;
 }
 
-void TextureCache::RefreshImage(ImageId id) {
+void TextureCache::RefreshImage(ImageId id, bool discard_contents, uint32_t view_base_level,
+                                uint32_t view_level_count) {
 	auto& image = m_slot_images[id];
 	if (image.depth_id &&
 	    (m_slot_images[image.depth_id].info.metadata.stencil_compressed ||
@@ -3749,9 +3769,61 @@ void TextureCache::RefreshImage(ImageId id) {
 		return;
 	}
 	TrackImage(id);
+	if (discard_contents && !image.depth_id && !image.info.IsDepth() && !image.info.HasStencil() &&
+	    !image.info.IsVolume() && image.info.samples == 1 &&
+	    image.info.metadata.compression == VideoOutCompression::Uncompressed &&
+	    (!image.info.HasMetadata() || image.info.metadata.range.Empty() ||
+	     !HasPendingMetaClear(image.info.metadata.range.address, image.info.metadata.range.size))) {
+		if (image.info.resources.levels == 1u) {
+			if (image.IsBufferModified() || image.IsCpuDirty() || image.IsMaybeCpuDirty()) {
+				if (SettlePendingGuestWrites(image.info.data.address, image.info.data.size)) {
+					TrackImage(id);
+				}
+				image.ClearBufferModified();
+				image.applied_clears.clear();
+				if (image.ConsumeGpuOverwrittenByCpu()) {
+					image.ClearGpuModified();
+				}
+				image.RefreshComplete();
+				SyncGpuModifiedPages(image);
+			}
+			return;
+		}
+		if (view_level_count == 1u && view_base_level < image.info.resources.levels && view_base_level < 32u) {
+			if (image.IsMaybeCpuDirty()) {
+				image.ResolveMaybeCpuHash(image.HashGuestEdges());
+				SyncGpuModifiedPages(image);
+			}
+			if (!image.IsDefinitelyCpuDirty()) {
+				if (image.IsMipRangeBufferModified(view_base_level, 1u)) {
+					if (SettlePendingGuestWrites(image.info.data.address, image.info.data.size)) {
+						TrackImage(id);
+					}
+					if (!image.IsDefinitelyCpuDirty()) {
+						image.ClearBufferModifiedMip(view_base_level);
+						image.applied_clears.clear();
+						if (!image.IsBufferModified()) {
+							if (image.ConsumeGpuOverwrittenByCpu()) {
+								image.ClearGpuModified();
+							}
+							image.RefreshComplete();
+						}
+						SyncGpuModifiedPages(image);
+						return;
+					}
+				} else {
+					return;
+				}
+			}
+		}
+	}
 	if (image.IsMaybeCpuDirty()) {
 		image.ResolveMaybeCpuHash(image.HashGuestEdges());
 		SyncGpuModifiedPages(image);
+	}
+	if (!discard_contents && view_level_count != 0u && !image.IsDefinitelyCpuDirty() &&
+	    !image.IsMipRangeBufferModified(view_base_level, view_level_count)) {
+		return;
 	}
 	bool cpu_dirty = image.IsBufferModified() || image.IsDefinitelyCpuDirty();
 	if (image.info.metadata.compression != VideoOutCompression::Uncompressed) {
@@ -4650,7 +4722,7 @@ bool TextureCache::QueueRefresh(ImageId id) {
 	}
 	const auto binding = UploadBinding(image);
 	if (image.info.samples > 1 || binding == BindingType::DepthTarget || image.IsPartiallyCpuDirty() ||
-	    IsPromotedR8(image.info) ||
+	    image.IsPartialBufferModified() || IsPromotedR8(image.info) ||
 	    (!image.info.IsTiled() && image.info.GetColorTransform() != ColorTransform::None) ||
 	    (!image.IsBufferModified() && image.write_count == 0 && IsTargetImage(image) && WasDiscardedTarget(image))) {
 		InitializeImage(id);
@@ -4910,7 +4982,7 @@ ImageId TextureCache::FindImageFromRange(uint64_t address, uint64_t size, bool e
 	return selected;
 }
 
-vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc,
+vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc, bool discard_contents,
                                        std::source_location caller) {
 	if (desc.type == BindingType::Storage) {
 		CollectHotPagesOf(id);
@@ -4937,7 +5009,8 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc,
 	if (!image.registered || image.depth_id || image.binding.needs_rebind) {
 		EXIT("TextureCache: texture requires rediscovery before final acquisition\n");
 	}
-	RefreshImage(id);
+	RefreshImage(id, discard_contents && desc.type == BindingType::Storage, desc.view_info.base_level,
+	             desc.view_info.level_count);
 	MaterializeHtileClear(id);
 	if (image.info.HasStencil() &&
 	    desc.info.data.address >= image.info.stencil.address &&
@@ -4949,7 +5022,7 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc,
 	switch (desc.type) {
 		case BindingType::Texture: break;
 		case BindingType::Storage:
-			CommitGpuWrite(image);
+			CommitGpuWrite(image, image.IsPartialBufferModified());
 			TrackImageDownload(id, image);
 			break;
 		default: EXIT("TextureCache: invalid texture binding\n");
@@ -5110,11 +5183,13 @@ void TextureCache::MarkGpuWritten(ImageId id) {
 	}
 }
 
-void TextureCache::CommitGpuWrite(Image& image) {
+void TextureCache::CommitGpuWrite(Image& image, bool preserve_buffer_modified) {
 	if (!image.depth_id && image.backing.image == nullptr) {
 		EXIT("TextureCache: GPU writes require a native image or stencil association\n");
 	}
-	image.ClearBufferModified();
+	if (!preserve_buffer_modified) {
+		image.ClearBufferModified();
+	}
 	image.RefreshComplete();
 	image.MarkGpuModified();
 	SyncGpuModifiedPages(image);
@@ -5226,9 +5301,11 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 	auto&      image = m_slot_images[id];
 	const bool depth_only_clear = preserve_clear_content && image.info.IsDepth() && range.levelCount == 1 &&
 	                              range.aspectMask == vk::ImageAspectFlagBits::eDepth;
+	const bool color_single_mip_clear = !image.info.IsDepth() && !image.info.IsVolume() && range.levelCount == 1 &&
+	                                    range.aspectMask == vk::ImageAspectFlagBits::eColor;
 	const bool already_clean_gpu =
-	    preserve_clear_content && (!image.info.IsDepth() || depth_only_clear) && image.IsGpuModified() &&
-	    !image.IsBufferModified() && !image.IsCpuDirty();
+	    (preserve_clear_content ? (!image.info.IsDepth() || depth_only_clear) : color_single_mip_clear) &&
+	    image.IsGpuModified() && !image.IsBufferModified() && !image.IsCpuDirty();
 	const auto encode_clear = [&](const vk::ClearValue& clear) {
 		if (!depth_only_clear) return clear.color;
 		const std::array<uint32_t, 4> bits {std::bit_cast<uint32_t>(clear.depthStencil.depth)};
@@ -5264,15 +5341,18 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 			}
 			if (conflict) break;
 		}
-		if (!conflict && (depth_only_clear || image.applied_clears.size() + runs.size() <= MaxAppliedClears)) {
-			keep_clear_content = !depth_only_clear;
+		if (!conflict && (depth_only_clear || !preserve_clear_content ||
+		                  image.applied_clears.size() + runs.size() <= MaxAppliedClears)) {
+			keep_clear_content = preserve_clear_content && !depth_only_clear;
 			all_runs_applied   = true;
 			for (const auto& run: runs) {
-				const auto run_color = encode_clear(run.clear);
-				const bool exists    = std::ranges::any_of(
+				const uint32_t run_end   = run.first + run.count;
+				const auto     run_color = encode_clear(run.clear);
+				const bool     exists    = std::ranges::any_of(
 				    image.applied_clears, [&](const Image::AppliedColorClear& prev) {
-					    return prev.level == range.baseMipLevel && prev.first_layer == run.first &&
-					           prev.layer_count == run.count && clear_compatible(prev, run_color);
+					    const uint32_t prev_end = prev.first_layer + prev.layer_count;
+					    return prev.level == range.baseMipLevel && prev.first_layer <= run.first &&
+					           prev_end >= run_end && clear_compatible(prev, run_color);
 				    });
 				if (!exists) {
 					all_runs_applied = false;
@@ -5295,16 +5375,23 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 	        range.layerCount == 0 || range.baseArrayLayer >= layers ||
 	        range.layerCount > layers - range.baseArrayLayer ||
 	        (range.aspectMask & aspects) != range.aspectMask);
-	if (all_runs_applied && range.levelCount == 1 && !runs.empty()) {
-		DropPendingMetaClears(image.info.data.address, image.info.data.size);
-		return;
-	}
 	uint32_t cleared = 0;
 	for (const auto& run: runs) cleared += run.count;
 	const bool full_subresources = range.baseMipLevel == 0 &&
 	                               range.levelCount == image.info.resources.levels &&
 	                               range.baseArrayLayer == 0 && cleared == layers;
 	const bool full_image = range.aspectMask == aspects && full_subresources;
+	if (all_runs_applied && range.levelCount == 1 && !runs.empty()) {
+		if (!preserve_clear_content) {
+			image.MarkGpuModified();
+			if (full_image) {
+				image.gpu_write_sequence =
+				    Image::gpu_write_sequences.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+			}
+		}
+		DropPendingMetaClears(image.info.data.address, image.info.data.size);
+		return;
+	}
 	TrackImage(id);
 	if (!full_image && (image.IsBufferModified() || image.IsCpuDirty())) {
 		InitializeImage(id);
@@ -5390,7 +5477,7 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 		DropPendingMetaClears(image.info.data.address, image.info.data.size);
 	} else {
 		CommitGpuWrite(image);
-		if (depth_only_clear) {
+		if (depth_only_clear || color_single_mip_clear) {
 			image.applied_clears.clear();
 			image.applied_clears_version = image.ContentVersion();
 			if (runs.size() <= MaxAppliedClears) {
@@ -5423,11 +5510,21 @@ bool TextureCache::ClearImageRect(CommandBuffer& command, ImageId id, vk::Format
 	    static_cast<uint64_t>(rect.offset.y) + rect.extent.height > mip_h) {
 		return false;
 	}
+	const bool full_image = level == 0u && image.info.resources.levels == 1u &&
+	                        layer == 0u && image.backing.layers == 1u &&
+	                        rect.offset.x == 0 && rect.offset.y == 0 &&
+	                        rect.extent.width == mip_w && rect.extent.height == mip_h;
 	TrackImage(id);
 	if (image.IsBufferModified() || image.IsCpuDirty()) {
-		InitializeImage(id);
-		if (image.info.samples == 1 && (image.IsBufferModified() || image.IsCpuDirty())) {
-			EXIT("TextureCache: image rect clear retained guest ownership\n");
+		if (full_image) {
+			if (SettlePendingGuestWrites(image.info.data.address, image.info.data.size)) {
+				TrackImage(id);
+			}
+		} else {
+			InitializeImage(id);
+			if (image.info.samples == 1 && (image.IsBufferModified() || image.IsCpuDirty())) {
+				EXIT("TextureCache: image rect clear retained guest ownership\n");
+			}
 		}
 	}
 	command.EndRendering();
@@ -6044,8 +6141,9 @@ void TextureCache::ApplyPartialBufferCopy(uint64_t address, uint64_t size, const
 
 bool TextureCache::CopyImageFromBuffer(uint64_t destination, uint64_t source, uint64_t size) {
 	if (size == 0 || destination == source || !GuestRange {destination, size}.Valid() ||
-	    !GuestRange {source, size}.Valid() || !MayHoldRegisteredPages(source, size) ||
-	    !MayHoldRegisteredPages(destination, size)) {
+	    !GuestRange {source, size}.Valid() ||
+	    (destination < source + size && source < destination + size) ||
+	    !MayHoldRegisteredPages(source, size) || !MayHoldRegisteredPages(destination, size)) {
 		return false;
 	}
 	if (m_page_manager.HasHotPages()) {
@@ -6080,47 +6178,70 @@ bool TextureCache::CopyImageFromBuffer(uint64_t destination, uint64_t source, ui
 	const auto& src_backing = m_slot_images[source_id].backing;
 	const auto  src_block   = vk::blockSize(src_backing.format);
 	Common::SmallVector<ImageId, 8> targets;
+	Common::SmallVector<ImageId, 8> evict_aliases;
 	bool                            partial_overlap = false;
 	ForEachImageInRegion(destination, size, [&](ImageId id, Image& image) {
 		if (!image.registered) {
 			return false;
 		}
-		if (image.info.data.address != destination) {
+		const bool exact_compatible =
+		    id != source_id && image.info.data.address == destination && !image.depth_id &&
+		    image.backing.image != nullptr && image.info.data.size == size &&
+		    image.info.type == src_info.type && image.info.extent == src_info.extent &&
+		    image.info.resources == src_info.resources && image.info.tile_mode == src_info.tile_mode &&
+		    image.info.samples == src_info.samples && image.info.pitch == src_info.pitch &&
+		    image.info.bytes_per_block == src_info.bytes_per_block &&
+		    image.info.GetColorTransform() == src_info.GetColorTransform() &&
+		    image.info.metadata.compression == VideoOutCompression::Uncompressed &&
+		    (!image.info.HasMetadata() || image.info.metadata.range.Empty() ||
+		     !HasPendingMetaClear(image.info.metadata.range.address, image.info.metadata.range.size)) &&
+		    !image.info.HasStencil() && !image.info.IsDepth() && !image.info.IsVolume() &&
+		    !IsPromotedR8(image.info) && image.backing.image_type == src_backing.image_type &&
+		    image.backing.mip_levels == src_backing.mip_levels &&
+		    image.backing.layers == src_backing.layers && image.backing.extent == src_backing.extent &&
+		    static_cast<bool>(image.backing.usage & vk::ImageUsageFlagBits::eTransferDst) &&
+		    (image.backing.format == src_backing.format ||
+		     (!image.info.IsBlock() && !src_info.IsBlock() &&
+		      vk::blockSize(image.backing.format) == src_block));
+		if (exact_compatible) {
+			targets.push_back(id);
+			return false;
+		}
+		const bool fully_covered =
+		    image.info.data.address >= destination && image.info.data.End() <= destination + size;
+		const bool has_pending_meta =
+		    image.info.HasMetadata() && !image.info.metadata.range.Empty() &&
+		    HasPendingMetaClear(image.info.metadata.range.address, image.info.metadata.range.size);
+		const bool evictable =
+		    id != source_id && !image.depth_id && !image.binding.is_target && !image.binding.is_bound &&
+		    !image.binding.shader_write && image.table_pins == 0 && !image.usage.video_out &&
+		    !image.HasPendingHtileClear() && image.stencil_ids.empty() &&
+		    (fully_covered || (!image.IsGpuModified() && !has_pending_meta && image.readback_begin == 0));
+		if (!evictable) {
 			partial_overlap = true;
 			return true;
 		}
-		if (image.depth_id || image.backing.image == nullptr ||
-		    image.info.data.size != size || image.info.type != src_info.type ||
-		    image.info.extent != src_info.extent || image.info.resources != src_info.resources ||
-		    image.info.tile_mode != src_info.tile_mode || image.info.samples != src_info.samples ||
-		    image.info.pitch != src_info.pitch ||
-		    image.info.bytes_per_block != src_info.bytes_per_block ||
-		    image.info.GetColorTransform() != src_info.GetColorTransform() ||
-		    image.info.metadata.compression != VideoOutCompression::Uncompressed ||
-		    (image.info.HasMetadata() && !image.info.metadata.range.Empty() &&
-		     HasPendingMetaClear(image.info.metadata.range.address, image.info.metadata.range.size)) ||
-		    image.info.HasStencil() || image.info.IsDepth() ||
-		    image.info.IsVolume() || IsPromotedR8(image.info) ||
-		    image.backing.image_type != src_backing.image_type ||
-		    image.backing.mip_levels != src_backing.mip_levels ||
-		    image.backing.layers != src_backing.layers ||
-		    image.backing.extent != src_backing.extent ||
-		    !(image.backing.usage & vk::ImageUsageFlagBits::eTransferDst)) {
-			partial_overlap = true;
-			return true;
-		}
-		const bool format_ok = image.backing.format == src_backing.format ||
-		                       (!image.info.IsBlock() && !src_info.IsBlock() &&
-		                        vk::blockSize(image.backing.format) == src_block);
-		if (!format_ok) {
-			partial_overlap = true;
-			return true;
-		}
-		targets.push_back(id);
+		evict_aliases.push_back(id);
 		return false;
 	});
 	if (partial_overlap || targets.size() == 0) {
 		return false;
+	}
+	for (const auto alias_id: evict_aliases) {
+		const auto& alias = m_slot_images[alias_id];
+		const bool  fully_covered =
+		    alias.info.data.address >= destination && alias.info.data.End() <= destination + size;
+		if (!fully_covered && m_download_images.contains(alias_id)) {
+			return false;
+		}
+	}
+	for (const auto alias_id: evict_aliases) {
+		auto& alias = m_slot_images[alias_id];
+		if (!alias.registered) {
+			continue;
+		}
+		alias.StateChanged();
+		FreeImage(alias_id);
 	}
 	auto& source_image = m_slot_images[source_id];
 	TouchImage(source_image);
