@@ -1970,6 +1970,117 @@ const char* ProbeIndexedWaitLabelsAndSupersede(GraphicContext& graphics) {
 	return failure;
 }
 
+const char* ProbeNonFlipUconfigAndNopOnGpuModifiedPage(GraphicContext& graphics) {
+	constexpr uint64_t Page     = 0x4000;
+	constexpr uint32_t Pattern1 = 0x13579BDFu;
+	constexpr uint32_t Pattern2 = 0x12345678u;
+	constexpr uint32_t Pattern3 = 0x55AAu;
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, 3 * Page, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map flexible memory for uconfig/nop backing test");
+	const auto base         = reinterpret_cast<uint64_t>(guest);
+	const auto code_store   = base + 0x000u;
+	const auto result_addr1 = base + 0x200u;
+	const auto result_addr2 = base + 0x210u;
+	const auto host_label   = base + 0x220u;
+	const auto gpu_addr     = base + Page + 0x000u;
+	const auto ib_addr1     = base + Page + 0x400u;
+	const auto ib_addr2     = base + Page + 0x800u;
+	const ScopeExit cleanup {[&] { (void)sceKernelMunmap(base, 3 * Page); }};
+	const std::vector<uint8_t> zeros(3 * Page, 0u);
+	Libs::LibKernel::Memory::WriteBacking(base, zeros.data(), zeros.size());
+
+	const auto sh_store = MakeStoreZeroShader(Pattern1);
+	Libs::LibKernel::Memory::WriteBacking(code_store, sh_store.data(), sizeof(sh_store));
+	ShaderMapUserData(code_store, {.type = Prospero::ShaderBinaryType::kCs,
+	                               .code_size_bytes = static_cast<uint32_t>(sizeof(sh_store))});
+
+	std::vector<uint32_t> ib1;
+	ib1.push_back(KYTY_PM4(2, Pm4::IT_NOP, Pm4::R_PUSH_MARKER));
+	ib1.push_back(0u);
+	ib1.push_back(KYTY_PM4(3, Pm4::IT_SET_UCONFIG_REG, 1u));
+	ib1.push_back(Pm4::SQ_THREAD_TRACE_USERDATA_2);
+	ib1.push_back(0x00000001u);
+	AppendReleaseMem32(ib1, result_addr1, Pattern2);
+	Libs::LibKernel::Memory::WriteBacking(ib_addr1, ib1.data(), ib1.size() * sizeof(uint32_t));
+
+	std::vector<uint32_t> ib2;
+	ib2.push_back(KYTY_PM4(3, Pm4::IT_SET_UCONFIG_REG, 1u));
+	ib2.push_back(Pm4::SQ_THREAD_TRACE_USERDATA_2);
+	ib2.push_back(0x00000002u);
+	AppendWaitRegMem32Equal(ib2, host_label, 0xAAu);
+	AppendReleaseMem32(ib2, result_addr2, Pattern3);
+	Libs::LibKernel::Memory::WriteBacking(ib_addr2, ib2.data(), ib2.size() * sizeof(uint32_t));
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu = renderer.GetGpu();
+		const ScopeExit shutdown {[&] {
+			gpu.WaitForIdle();
+			BufferCacheTestAccess::DiscardGpuWrites(renderer.GetBufferCache(), base, 3 * Page);
+			renderer.ShutdownGpu();
+		}};
+
+		std::vector<uint32_t> cmd_seed;
+		AppendCsSetupAndDispatch(cmd_seed, code_store, gpu_addr, 4u);
+		gpu.Submit(cmd_seed);
+		gpu.WaitForIdle();
+
+		bool page_mod_before = false;
+		bool ib_dirty_before = true;
+		gpu.SendCommandSync([&] {
+			auto& buffers = renderer.GetBufferCache();
+			page_mod_before = buffers.IsRegionGpuModified(ib_addr1, 64u);
+			ib_dirty_before = buffers.HasGpuDirtyBytes(ib_addr1, 64u);
+		});
+		if (!page_mod_before || ib_dirty_before) {
+			return "setup did not leave ib_addr1 clean on a GPU-modified page";
+		}
+
+		std::vector<uint32_t> cmd1;
+		cmd1.push_back(KYTY_PM4(4, Pm4::IT_INDIRECT_BUFFER, 0));
+		cmd1.push_back(Low32(ib_addr1));
+		cmd1.push_back(High32(ib_addr1));
+		cmd1.push_back(static_cast<uint32_t>(ib1.size()));
+		gpu.Submit(cmd1);
+		gpu.WaitForIdle();
+
+		bool page_mod_after = false;
+		gpu.SendCommandSync([&] {
+			page_mod_after = renderer.GetBufferCache().IsRegionGpuModified(ib_addr1, 64u);
+		});
+		if (!page_mod_after) {
+			failure = "non-flip IT_NOP or IT_SET_UCONFIG_REG triggered unnecessary readback on GPU-modified page";
+		} else if (FinishAndReadWord(renderer, result_addr1) != Pattern2) {
+			failure = "non-flip uconfig and nop indirect buffer did not execute expected RELEASE_MEM";
+		}
+
+		if (failure == nullptr) {
+			ReadbackExecutorGate gate(gpu);
+			Require(gate.Arm(std::chrono::milliseconds(500)), "could not arm executor gate for packet wait test");
+			std::vector<uint32_t> cmd_wait;
+			AppendCsSetupAndDispatch(cmd_wait, code_store, gpu_addr, 4u);
+			cmd_wait.push_back(KYTY_PM4(4, Pm4::IT_INDIRECT_BUFFER, 0));
+			cmd_wait.push_back(Low32(ib_addr2));
+			cmd_wait.push_back(High32(ib_addr2));
+			cmd_wait.push_back(static_cast<uint32_t>(ib2.size()));
+			gpu.Submit(cmd_wait);
+			(void)gate.WaitForEntry(std::chrono::milliseconds(200));
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			gate.Release();
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			WriteBackingWord(host_label, 0xAAu);
+			gpu.WaitForIdle();
+			if (FinishAndReadWord(renderer, result_addr2) != Pattern3) {
+				failure = "stale m_packet_wait_sequence prevented subsequent WAIT_REG_MEM completion";
+			}
+		}
+	}
+	return failure;
+}
+
 int RunAllProbes() {
 	try {
 		Common::InitializeThreads();
@@ -2032,6 +2143,10 @@ int RunAllProbes() {
 			return 1;
 		}
 		if (const auto* failure = ProbeIndexedWaitLabelsAndSupersede(gpu.graphics)) {
+			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
+			return 1;
+		}
+		if (const auto* failure = ProbeNonFlipUconfigAndNopOnGpuModifiedPage(gpu.graphics)) {
 			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
 			return 1;
 		}
