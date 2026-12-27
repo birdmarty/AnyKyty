@@ -31,6 +31,15 @@ using namespace Libs::Graphics;
 
 namespace Libs::Graphics {
 
+struct GuestGpuExecWaitTestAccess {
+	static uint64_t ExecWaitSkips(const GuestGpu& gpu) {
+		return gpu.m_exec_wait_skips.load(std::memory_order_relaxed);
+	}
+	static void NotifyLabel(GuestGpu& gpu) {
+		gpu.NotifyLabelProgress();
+	}
+};
+
 struct BufferCacheTestAccess {
 	static void DiscardGpuWrites(BufferCache& cache, uint64_t address, uint64_t size) {
 		cache.DiscardGpuWrites(address, size);
@@ -2081,6 +2090,73 @@ const char* ProbeNonFlipUconfigAndNopOnGpuModifiedPage(GraphicContext& graphics)
 	return failure;
 }
 
+const char* ProbeWaitLabelSkipsSpuriousExecutionWakeup(GraphicContext& graphics) {
+	constexpr uint64_t Page    = 0x4000;
+	constexpr uint64_t MapSize = 4u * Page;
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, MapSize, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map flexible memory for execution-wait wakeup test");
+	const auto base      = reinterpret_cast<uint64_t>(guest);
+	const auto pred_addr = base + Page;
+	const auto dst_addr  = base + 2u * Page;
+	const ScopeExit cleanup {[&] { (void)sceKernelMunmap(base, MapSize); }};
+
+	const std::vector<uint8_t> zeros(MapSize, 0u);
+	Libs::LibKernel::Memory::WriteBacking(base, zeros.data(), zeros.size());
+	const uint64_t pred_val = 0u;
+	Libs::LibKernel::Memory::WriteBacking(pred_addr, &pred_val, sizeof(pred_val));
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu       = renderer.GetGpu();
+		auto& scheduler = renderer.GetCommandScheduler();
+		const ScopeExit shutdown {[&] {
+			gpu.WaitForIdle();
+			BufferCacheTestAccess::DiscardGpuWrites(renderer.GetBufferCache(), base, MapSize);
+			renderer.ShutdownGpu();
+		}};
+
+		gpu.WaitForIdle();
+		ReadbackExecutorGate gate(gpu);
+		Require(gate.Arm(std::chrono::milliseconds(500)), "could not arm executor gate");
+		gpu.SendCommand([] {});
+		if (!gate.WaitForEntry(std::chrono::milliseconds(200))) {
+			gate.Release();
+			return "executor gate did not enter in time";
+		}
+
+		std::vector<uint32_t> cmd;
+		AppendSetPredication32NonZero(cmd, 0u, pred_addr);
+		AppendWriteData32(cmd, dst_addr, 0x778899aau, true);
+		AppendClearPredication(cmd);
+		gpu.Submit(cmd);
+
+		(void)WaitUntil([&] { return gpu.ExecutionWaiting(); }, 200);
+		const uint64_t skips_before = GuestGpuExecWaitTestAccess::ExecWaitSkips(gpu);
+		for (int i = 0; i < 6; i++) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(3));
+			GuestGpuExecWaitTestAccess::NotifyLabel(gpu);
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		const uint64_t skips_after = GuestGpuExecWaitTestAccess::ExecWaitSkips(gpu);
+		gate.Release();
+		gpu.WaitForIdle();
+		gpu.SendCommandSync([&] {
+			scheduler.Flush();
+			scheduler.Finish();
+			scheduler.DrainPriorityOperations();
+		});
+		if (skips_after <= skips_before) {
+			failure = "WaitLabel did not keep execution-sequence blocked queue asleep on unrelated label progress";
+		} else if (ReadBackingWord(dst_addr, "could not read predicated dst_addr backing") != 0x778899aau) {
+			failure = "execution-sequence blocked queue did not wake and execute after gate release";
+		}
+	}
+	return failure;
+}
+
 int RunAllProbes() {
 	try {
 		Common::InitializeThreads();
@@ -2147,6 +2223,10 @@ int RunAllProbes() {
 			return 1;
 		}
 		if (const auto* failure = ProbeNonFlipUconfigAndNopOnGpuModifiedPage(gpu.graphics)) {
+			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
+			return 1;
+		}
+		if (const auto* failure = ProbeWaitLabelSkipsSpuriousExecutionWakeup(gpu.graphics)) {
 			std::fprintf(stderr, "kyty_shim_cp_targeted_waits: FAILED: %s\n", failure);
 			return 1;
 		}
