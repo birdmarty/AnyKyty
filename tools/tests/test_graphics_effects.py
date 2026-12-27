@@ -203,6 +203,86 @@ class EffectStates(unittest.TestCase):
         for line in requests:
             self.assertTrue(set(generic.pipeline_modules(line)) <= modules)
 
+    def test_headers_only_omits_zero_ud_derives_slots_and_adds_integer_uint_candidates(self):
+        vs = vertex_header(outputs=(0x000, 0x205, 0x406))
+        ps = pixel_header(color_format=0x7, mask=0xf, inputs=(0x0, 0x300005, 0x400006))
+        ps[2] = [(0xa, 0x22c0311), (0xb, 0x200)]
+        builder = effects.build([], {VS: [vs], PS: [ps]}, hash64, False, True)
+        pixels = modules(builder, "ps")
+        self.assertEqual(len(pixels), 2)
+        for text in pixels:
+            tokens = set(text.split())
+            self.assertNotIn("ud=0", tokens)
+            self.assertIn("in=0,3080002,404", tokens)
+            self.assertIn("omode=7", tokens)
+        self.assertTrue(any("uint=1" in text.split() for text in pixels))
+
+    def test_mesh_passthrough_omits_mops_for_triangle_primitives(self):
+        cx = [(0x1ff, 64), (0x207, 0), (0x2ce, 1), (0x2d3, 1)]
+        sh = [(0x8a, 0x22c0000), (0x8b, (1 << 19) | 0x8)]
+        special = [0x25b, (32 << 9) | 32, 0x2d5, 0, 0, 0, 0, 0, 0x29b, 0, 0, 0]
+        rec = [effects.VERTEX, cx, sh, 0, 0, [], [], [0xffff] * 11, special]
+        variants = effects.vertex_static(rec)
+        by_prim = {v["fields"]["mprim"]: v["fields"] for v in variants}
+        self.assertEqual(by_prim["1"].get("mops"), "1")
+        self.assertEqual(by_prim["2"].get("mops"), "2")
+        for tri in ("4", "5", "6"):
+            self.assertNotIn("mops", by_prim[tri])
+
+    def test_headers_only_cli_runs_without_sgd5_bundle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root / "empty.code"
+            store.write_bytes((0x3145444F4359544B).to_bytes(8, "little"))
+            records = root / "creation-records.bin"
+            records.write_bytes(b"not an SGD5 bundle")
+            manifest = root / "headers.kpm"
+            rc = effects.main([str(store), str(records), "--headers-only", "--stage-libraries",
+                               "--manifest", str(manifest)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(manifest.read_text().splitlines(), [effects.HEADER])
+
+    def test_headers_only_emits_multi_slot_semantic_combinations(self):
+        vs1 = vertex_header(outputs=(0x000, 0x105))
+        vs2 = vertex_header(outputs=(0x000, 0x205))
+        ps = pixel_header(color_format=0x4, mask=0xf, inputs=(0x0, 0x5))
+        builder = effects.build([], {VS: [vs1], "00000000000000ac": [vs2], PS: [ps]}, hash64, False, True)
+        pixels = modules(builder, "ps")
+        in_values = sorted(next(tok for tok in text.split() if tok.startswith("in=")) for text in pixels)
+        self.assertEqual(in_values, ["in=0,1", "in=0,2"])
+
+    def test_sint_export_emits_sint_and_leaves_wide_exports_unchanged(self):
+        self.assertEqual(effects.WIDE_EXPORTS, {1, 2, 3, 9})
+        self.assertEqual(effects.uint_candidates([8, 7], [0, 1], [dict(enable=0)] * 2, True), [0])
+        ps = pixel_header(color_format=0x8, mask=0xf, inputs=(0x0,))
+        builder = effects.build([], {PS: [ps]}, hash64, False, True)
+        pixels = modules(builder, "ps")
+        self.assertEqual(len(pixels), 2)
+        self.assertFalse(any(any(tok.startswith("uint=") for tok in text.split()) for text in pixels))
+        self.assertTrue(any("sint=1" in text.split() for text in pixels))
+        vs = vertex_header(outputs=(0x000,))
+        bundle_builder = effects.build(bundles(), {VS: [vs], PS: [ps]}, hash64, True, False)
+        bundle_pixels = modules(bundle_builder, "ps")
+        self.assertFalse(any(any(tok.startswith(("uint=", "sint=")) for tok in text.split()) for text in bundle_pixels))
+
+    def test_derived_vertex_outputs_ignores_hull_headers(self):
+        hull = [3, [(0x207, 0)], [(0x8a, 0x22c0000), (0x8b, 0x8)], 0, 0, [], [0x905], [0xffff] * 11, []]
+        vs = vertex_header(outputs=(0x105,))
+        mapping = effects.derived_vertex_outputs({VS: [vs], "00000000000000ad": [hull]})
+        self.assertEqual(mapping, {5: [1]})
+        self.assertIsNone(effects.derived_vertex_outputs({"00000000000000ad": [hull]}))
+
+    def test_unseen_ps_semantic_uses_identity_and_avoids_colliding_slots(self):
+        self.assertEqual(effects.interpolator_settings([0x0, 0x9], {0: [0]}), [(0, 9)])
+        self.assertEqual(effects.interpolator_settings([0x0, 0x1], {0: [0, 1], 1: [0, 1]}), [(0, 1), (1, 0)])
+        self.assertEqual(effects.interpolator_settings([0x0, 0x400000, 0x1], {0: [0], 1: [0, 1]}), [(0, 0x400, 1)])
+        many = {sem: [0, 1, 2] for sem in (0, 1, 2)}
+        settings = effects.interpolator_settings([0x0, 0x1, 0x2], many)
+        self.assertEqual(len(settings), 1)
+        slots = [val & 0x1f for val in settings[0]]
+        self.assertEqual(len(set(slots)), 3)
+
+
 
 if __name__ == "__main__":
     unittest.main()

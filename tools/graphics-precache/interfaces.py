@@ -86,8 +86,9 @@ def mesh_shapes(cx, sh, enable, special, wave, scratch):
         workgroup = ((threads + wave - 1) // wave) * wave
         shape = {"mt": f"{workgroup},1,1", "mprim": str(prim), "mppg": str(count), "mvpg": str(vertices),
                  "mmaxv": str(max_vertices), "mmaxp": str(max_prims)}
-        if output_size != 3:
-            shape["mops"] = str(output_size)
+        effective_output_size = size if not merged and not fast else output_size
+        if effective_output_size != 3:
+            shape["mops"] = str(effective_output_size)
         if fast:
             shape["mfast"] = ""
         if lds:

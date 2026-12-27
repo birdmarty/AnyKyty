@@ -225,8 +225,8 @@ def inventory(args, binary):
     store = args.output / 'shaders.code'
     env = recipe_environment(binary)
     if args.reuse_inventory is not None:
-        if args.graphics_bundle is None:
-            print('precache: --reuse-inventory needs --graphics-bundle', file=sys.stderr)
+        if args.graphics_bundle is None and not args.graphics_headers:
+            print('precache: --reuse-inventory needs --graphics-bundle or --graphics-headers', file=sys.stderr)
             return 64
         bindings = reuse_inventory(args)
         if bindings is None:
@@ -265,8 +265,17 @@ def inventory(args, binary):
         for image, mapping in bindings:
             command.extend(('--bindings', image, mapping))
         recipes = subprocess.run(command, env=env)
-    if recipes.returncode != 0 or args.graphics_bundle is None:
+    if recipes.returncode != 0:
         return recipes.returncode
+    if args.graphics_bundle is None:
+        if args.graphics_headers:
+            states = [sys.executable, tools / 'graphics-precache/effects.py', store,
+                      args.output / 'creation-records.bin', '--manifest', args.output / 'graphics-code.kpm',
+                      '--stage-libraries', '--headers-only']
+            for image in images:
+                states.extend(('--embedded-image', image))
+            return subprocess.run(states, env=env).returncode
+        return 0
     graphics = [sys.executable, tools / 'graphics-precache/bundle.py', args.graphics_bundle,
                 '--output', args.output / 'graphics-passes.json']
     for image in dict.fromkeys(image for image, _ in bindings):
@@ -710,6 +719,9 @@ def main():
     scan.add_argument('--graphics-bundle', type=Path, metavar='ASSET',
                       help='also export shipped shader stage pairs and render-state selections from a readable effect bundle, '
                            'and the graphics stage states for prepare-graphics --effects (code alone, code and effects)')
+    scan.add_argument('--graphics-headers', action='store_true',
+                      help='derive header-only generic graphics stage library modules directly from creation-records.bin '
+                           'without requiring an SGD5 effect bundle')
     scan.add_argument('--jobs', type=int, metavar='N', help='scan threads (default: logical CPUs minus 4, bounded by available memory)')
     scan.add_argument('--reuse-inventory', type=Path, metavar='DIR',
                       help='skip the title scan: link the finished inventory DIR (same executables and options) into the new output '
