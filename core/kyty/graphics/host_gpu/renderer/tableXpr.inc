@@ -3892,6 +3892,10 @@ bool RenderExecutor::TableLikely(const HW::Shader& shaders) const noexcept {
 	       m_table_mixed_until[slot].load(std::memory_order_relaxed) >= TableConfidenceThreshold;
 }
 
+bool TablePlainTrianglePrimitive(Prospero::PrimitiveType type) noexcept {
+	return type == Prospero::PrimitiveType::kTriList || type == Prospero::PrimitiveType::kTriStrip;
+}
+
 bool RenderExecutor::TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint32_t count, uint32_t stride,
                                  uint64_t index_base, uint64_t index_bytes, vk::IndexType index_type,
                                  const DrawIndexArgs* direct, bool clean, const ShaderIndirectOffsets& offsets,
@@ -4027,7 +4031,7 @@ bool RenderExecutor::TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint
 			depth_control_refused =
 			    rc.copy_depth_to_color || rc.depth_clear_enable || rc.stencil_clear_enable || depth_stencil_copy;
 		}
-		if (ucfg.GetPrimType() == Prospero::PrimitiveType::kTriList && !ctx.HasObjectPrimitiveIdOutput() &&
+		if (TablePlainTrianglePrimitive(ucfg.GetPrimType()) && !ctx.HasObjectPrimitiveIdOutput() &&
 		    ctx.GetColorControl().mode <= 1u && (ucfg.GetPrimitiveResetControl() & 0x1u) == 0 &&
 		    !depth_control_refused) {
 			m_native_xpr->state_key = NativeXprStateKeyOf(buffer, &m_state_key_cache, m_context_id, m_user_config_id);
@@ -4040,7 +4044,7 @@ bool RenderExecutor::TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint
 			}
 		} else {
 			Spec::Refuse("xpr: not a plain triangle list");
-			Spec::Refuse(ucfg.GetPrimType() != Prospero::PrimitiveType::kTriList ? "xpr: plain list (primitive type)"
+			Spec::Refuse(!TablePlainTrianglePrimitive(ucfg.GetPrimType()) ? "xpr: plain list (primitive type)"
 			             : ctx.HasObjectPrimitiveIdOutput()                     ? "xpr: plain list (primitive id)"
 			             : ctx.GetColorControl().mode > 1u                      ? "xpr: plain list (color control mode)"
 			             : depth_control_refused                                ? "xpr: plain list (depth control)"
