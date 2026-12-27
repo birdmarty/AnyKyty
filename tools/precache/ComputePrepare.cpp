@@ -134,14 +134,18 @@ void PrepareLinkedModules(uint64_t hash, const ShaderRecompiler::Decoder::Progra
 
 PreparedComputeRecipe PrepareComputeModules(uint64_t hash, std::span<const uint32_t> code, const ComputeHeader& header,
                                             std::span<const ManifestModule>            recorded,
-                                            std::span<const std::span<const uint32_t>> functions) {
+                                            std::span<const std::span<const uint32_t>> functions,
+                                            bool                                       maintenance8) {
 	PreparedComputeRecipe prepared;
 	auto                  info = ComputeHeaderInput(header);
 	const std::vector<uint32_t> user_data(info.workgroup_register);
+	ShaderRecompiler::Spirv::Profile profile = ShaderRecompiler::Spirv::DefaultProfile;
+	profile.maintenance8                     = maintenance8;
 	ShaderRecompiler::CompileOptions options;
 	options.wave_size          = info.wave_size;
 	options.shader_hash        = hash;
 	options.dump_ir            = false;
+	options.profile            = &profile;
 	options.user_data          = user_data;
 	options.input_info.compute = &info;
 	auto source = ShaderRecompiler::PrepareShaderSource(code, options);

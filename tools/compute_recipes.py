@@ -195,6 +195,9 @@ def main():
                         help="also catalog compute programs found outside the input store and save their code in a separate store")
     parser.add_argument("--per-program", action="store_true",
                         help="require headers for the whole code store and group static compute states by program")
+    parser.add_argument("--allow-missing-headers", action="store_true",
+                        help="with --per-program, allow store programs without creation headers as long as all "
+                             "compute programs with headers have complete static state")
     args = parser.parse_args()
     if args.per_program and args.discovered_store:
         parser.error("--per-program requires recipes for the input store only")
@@ -220,8 +223,10 @@ def main():
     if args.per_program:
         missing = len(index.keys() - stages.keys())
         incomplete = counts[0] - len(compute_programs)
-        if missing or incomplete:
+        if incomplete or (missing and not args.allow_missing_headers):
             parser.error(f"{missing} store programs lack creation headers, {incomplete} compute programs lack static state")
+        if missing:
+            print(f"warning: {missing} store programs lack creation headers and are skipped", flush=True)
     if args.discovered_store:
         write_discovered_store(args.discovered_store, discovered)
     states = write_recipes(args.output, recipes, args.per_program)

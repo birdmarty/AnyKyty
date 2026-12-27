@@ -5782,7 +5782,8 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 			const bool ok = Common::Fallback::Run(
 			    "auto-precook skipped a compute shader recipe", "PipelineCache::RunAutoPrecook", recipe.code_hash, 0,
 			    true, [&] {
-				    prepared = PrepareComputeModules(recipe.code_hash, code_it->second, recipe.header, sigs, leaf_spans);
+				    prepared = PrepareComputeModules(recipe.code_hash, code_it->second, recipe.header, sigs, leaf_spans,
+				                                     m_graphics.maintenance8_enabled);
 			    });
 			if (ok && !prepared.modules.empty()) {
 				prepared_per_recipe[i] = std::move(prepared.modules);

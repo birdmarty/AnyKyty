@@ -260,6 +260,8 @@ def inventory(args, binary):
                    '--output', args.output / 'compute-recipes.txt']
         if args.program_recipes:
             command.append('--per-program')
+        if args.allow_missing_headers:
+            command.append('--allow-missing-headers')
         for image, mapping in bindings:
             command.extend(('--bindings', image, mapping))
         recipes = subprocess.run(command, env=env)
@@ -456,7 +458,8 @@ def leaf_functions(data, decompress, path):
     return count
 
 
-def prepare_compute_input(item, data, root, binary, signatures, decompress, resume, previous_successes, functions):
+def prepare_compute_input(item, data, root, binary, signatures, decompress, resume, previous_successes, functions,
+                          maintenance8=False):
     digest, words, start, end, variants = item
     code = None
     modules = set()
@@ -484,6 +487,8 @@ def prepare_compute_input(item, data, root, binary, signatures, decompress, resu
             command = [binary, '--prepare-compute']
             if functions is not None:
                 command.append(f'--functions={functions}')
+            if maintenance8:
+                command.append('--maintenance8')
             if digest in signatures:
                 recorded = work / 'signatures.kpm'
                 recorded.write_text('# kyty pipeline manifest v1\n' + ''.join(signatures[digest]))
@@ -523,6 +528,8 @@ def prepare(args, binary):
     resume = args.resume.resolve(strict=True) if args.resume else None
     fingerprints = input_fingerprint({'tool': binary, 'store': args.store, 'recipes': args.recipes,
                                       'selection': args.select, 'signatures': args.signatures})
+    if args.maintenance8:
+        fingerprints['maintenance8'] = True
     previous = {}
     deferred = set()
     if resume is not None:
@@ -562,7 +569,8 @@ def prepare(args, binary):
             functions.unlink()
             functions = None
         def translate(item):
-            return prepare_compute_input(item, data, root, binary, signatures, decompress, resume, previous, functions)
+            return prepare_compute_input(item, data, root, binary, signatures, decompress, resume, previous, functions,
+                                         args.maintenance8)
         for digest, start, end, outcomes, prepared, program_dropped in compute_results(
                 translate, compute_inputs(data, recipes, deferred), args.jobs):
             dropped += program_dropped
@@ -708,6 +716,8 @@ def main():
                            'directory and only derive the graphics states with --graphics-bundle')
     scan.add_argument('--program-recipes', action='store_true',
                       help='require complete code-store header coverage and emit program-keyed compute recipes')
+    scan.add_argument('--allow-missing-headers', action='store_true',
+                      help='with --program-recipes, allow store programs without creation headers')
     select = commands.add_parser('select', help='select shipped compute pass programs for prepare --select')
     select.add_argument('inventory', type=Path, help='shipped effect inventory JSON')
     select.add_argument('recipes', type=Path, help='validated compute creation recipes')
@@ -724,6 +734,8 @@ def main():
     prep.add_argument('--signatures', type=Path)
     prep.add_argument('--jobs', type=int, metavar='N', help='programs translated at once (default: logical CPUs minus 4)')
     prep.add_argument('--resume', type=Path, help='reuse successful recipes for identical inputs from a prior compute-* directory')
+    prep.add_argument('--maintenance8', action='store_true',
+                      help='enable VK_KHR_maintenance8 dynamic sample texel offset support during offline translation')
     graphics = commands.add_parser('prepare-graphics', help='prepare generic graphics modules and pipeline signatures')
     graphics.add_argument('store', type=Path)
     graphics.add_argument('signatures', type=Path, nargs='?', help='recorded pipeline manifest')

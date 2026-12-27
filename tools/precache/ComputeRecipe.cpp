@@ -35,7 +35,7 @@ bool ReadFunctions(const char* path, std::vector<std::vector<uint32_t>>& functio
 
 }
 
-int PrepareComputeRecipe(const char* signatures, const char* function_path) {
+int PrepareComputeRecipe(const char* signatures, const char* function_path, bool maintenance8) {
 	struct Input {
 		uint64_t hash;
 		uint32_t threads[3];
@@ -69,11 +69,13 @@ int PrepareComputeRecipe(const char* signatures, const char* function_path) {
 	std::vector<std::vector<uint32_t>> function_words;
 	if (!ReadFunctions(function_path, function_words)) return 64;
 	const std::vector<std::span<const uint32_t>> functions(function_words.begin(), function_words.end());
-	const auto prepared = PrepareComputeModules(input.hash, code, header, recorded, functions);
+	const auto prepared = PrepareComputeModules(input.hash, code, header, recorded, functions, maintenance8);
 	if (prepared.modules.empty() && prepared.refusal != "translation") {
 		std::fprintf(stderr, "Compute recipe refused: %s\n", prepared.refusal.c_str());
 		return 65;
 	}
+	ShaderRecompiler::Spirv::Profile profile = ShaderRecompiler::Spirv::DefaultProfile;
+	profile.maintenance8                     = maintenance8;
 	PipelineManifest manifest;
 	uint32_t         dropped = 0;
 	for (size_t index = 0; index < prepared.modules.size(); ++index) {
@@ -84,6 +86,7 @@ int PrepareComputeRecipe(const char* signatures, const char* function_path) {
 		options.wave_size                   = info.wave_size;
 		options.shader_hash                 = input.hash;
 		options.dump_ir                     = false;
+		options.profile                     = &profile;
 		options.user_data                   = user_data;
 		options.input_info.compute          = &info;
 		options.runtime_buffer_descriptors  = module.runtime_buffers;
