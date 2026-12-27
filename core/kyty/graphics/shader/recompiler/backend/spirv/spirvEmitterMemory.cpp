@@ -889,8 +889,11 @@ uint32_t BufferIndexInBounds(ValueEmitContext& ctx, const IR::Inst& inst,
 	const bool indexed = buffer.source < sources.size() &&
 	    sources[buffer.source].indirect_descriptor &&
 	    sources[buffer.source].indirect_descriptor->indexed;
-	const auto live_bounds = !indexed && binding < state.memory_bounds.size()
-	    ? state.memory_bounds[binding].structured : 0u;
+	const auto live_bounds =
+	    !indexed && state.program.table_mode && mem.resource < state.table_structured_bounds.size() &&
+	            state.table_structured_bounds[mem.resource] != 0u
+	        ? state.table_structured_bounds[mem.resource]
+	        : (!indexed && binding < state.memory_bounds.size() ? state.memory_bounds[binding].structured : 0u);
 	if (live_bounds != 0u && size.dynamic == 0u && !resource.non_uniform && !resource.physical &&
 	    args.dynamic_offset == 0u)
 		return bound_raw(LiveBufferIndexInBounds(ctx, inst, mem, resource.element_bits, payload_in_bounds, size.bytes));
