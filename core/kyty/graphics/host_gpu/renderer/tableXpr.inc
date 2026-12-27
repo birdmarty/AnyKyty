@@ -2089,7 +2089,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 					} else {
 						const bool cpu_written = buffer_cache.IsRegionCpuDirty(address, size) &&
 						                         !buffer_cache.IsRegionGpuModified(address, size);
-						if (cpu_written && size <= uint64_t {64} * 1024u &&
+						if (cpu_written && size <= BufferCache::CACHING_PAGESIZE &&
 						    (spec == nullptr || !spec->JournalIntersects(address, size))) {
 							auto* const shared = spec == nullptr && Role() == 0
 							                         ? &table.ring_copies[((address ^ (size << 40u)) * 0x9e3779b97f4a7c15ull) >> 52u]
