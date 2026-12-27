@@ -462,7 +462,8 @@ bool MatchesBufferCheck(const BufferCheck& check, const std::array<uint32_t, 4>&
 		packed_stride |= ShaderRecompiler::IR::ExactBufferBounds;
 	if (!vector_access) packed_stride = 0u;
 	const bool any_stride  = !swizzle && (check.flags & BufferCheck::AllowAnyStride) != 0u;
-	const auto stride_bits = any_stride ? ~0x3fffu : ~0u;
+	const auto stride_bits =
+	    any_stride ? ~(ShaderRecompiler::IR::BufferStrideMask | ShaderRecompiler::IR::StructuredBufferBounds) : ~0u;
 	return (packed_stride & stride_bits) == (check.packed_stride & stride_bits) &&
 	       (runtime_fmt ||
 	        ((formatted ? static_cast<uint32_t>(descriptor.Format())

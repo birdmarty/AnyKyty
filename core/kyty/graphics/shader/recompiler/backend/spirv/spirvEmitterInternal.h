@@ -419,6 +419,7 @@ struct EmitterState {
 	std::vector<uint32_t>                            table_bases;
 	std::vector<uint32_t>                            table_lengths;
 	std::vector<uint32_t>                            table_strides;
+	std::vector<uint32_t>                            table_structured_bounds;
 	std::vector<uint32_t>                            table_buffer_words;
 	uint32_t                                         uniform_buffer_variable = 0;
 	spv::StorageClass                                lds_storage_class = spv::StorageClassFunction;

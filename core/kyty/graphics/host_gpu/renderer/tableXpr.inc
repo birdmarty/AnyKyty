@@ -45,7 +45,8 @@ bool TableBufferSpecialized(const ShaderRecompiler::IR::BufferResource&         
 	const bool any_stride = !swizzle && (specialized.packed_stride & (1u << 14u)) == 0u &&
 	                        resource.indirect_root == ShaderRecompiler::IR::BufferResource::NoIndirectBuffer &&
 	                        resource.indirect_resources.empty();
-	const auto stride_bits = any_stride ? ~0x3fffu : ~0u;
+	const auto stride_bits =
+	    any_stride ? ~(ShaderRecompiler::IR::BufferStrideMask | ShaderRecompiler::IR::StructuredBufferBounds) : ~0u;
 	return (packed_stride & stride_bits) == (specialized.packed_stride & stride_bits) &&
 	       (runtime_format ||
 	        ((resource.formatted ? descriptor.Format() : Prospero::BufferFormat::kInvalid) == specialized.descriptor_format &&
@@ -1654,17 +1655,7 @@ RenderExecutor::TableImageSet* RenderExecutor::TableSet(CommandBuffer& buffer, T
 		if (set == nullptr) return Spec::Refuse("set: none resolved"), nullptr;
 	}
 	set->used_frame.store(frame, std::memory_order_relaxed);
-	if (set->refused) {
-		if (set->spec_refused && Role() == 0 && !pair.respecialize && pair.spec_tracker.NoteMiss()) {
-			const auto write = CatalogWrite();
-			for (uint32_t st = 0; st < 2; ++st) {
-				if (!set->spec_images[st].empty()) pair.override_images[st] = set->spec_images[st];
-				if (!set->spec_samplers[st].empty()) pair.override_samplers[st] = set->spec_samplers[st];
-			}
-			pair.respecialize = true;
-		}
-		return LiveCounters::Add(LiveCounters::TableRefusedSets), Spec::Refuse("table: refused set"), nullptr;
-	}
+	if (set->refused) return LiveCounters::Add(LiveCounters::TableRefusedSets), Spec::Refuse("table: refused set"), nullptr;
 	if (!TableValidateSet(*set)) {
 		Spec::Refuse("set: validation failed");
 		if (Spec::Current() != nullptr) return Spec::Refuse("table: set validation"), nullptr;
@@ -1844,7 +1835,10 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 		ShaderBufferResource descriptor;
 		std::copy_n(words4.begin(), 4, descriptor.fields);
 		if (descriptor.Type() != 0) return {0, 0};
-		return {words4[3], descriptor.Stride()};
+		const uint32_t stride = descriptor.Stride();
+		const uint32_t bounds =
+		    stride != 0u && descriptor.OutOfBounds() == 0u ? ShaderRecompiler::IR::StructuredBufferBounds : 0u;
+		return {words4[3], stride | bounds};
 	};
 	const auto requested_of = [](const std::array<uint32_t, 4>& words4) -> uint64_t {
 		ShaderBufferResource descriptor;
@@ -2019,72 +2013,6 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						const auto write = CatalogWrite();
 						pair.portable[st] |= 1u << i;
 						pair.respecialize = true;
-					} else if (Role() == 0 && !pair.respecialize && pair.spec_tracker.NoteMiss()) {
-						std::array<std::vector<ShaderRecompiler::IR::ResourceSpecialization::Buffer>, 2> next_buffers;
-						size_t at = 0;
-						for (uint32_t ost = 0; ost < stages; ++ost) {
-							if (pair.plans[ost] == nullptr || pair.tables[ost] == nullptr ||
-							    pair.programs[ost] == nullptr)
-								break;
-							const auto& stage_plan = pair.programs[ost]->table_plan;
-							auto&       snapshot   = table.snapshots[ost];
-							snapshot.buffers.resize(stage_plan.buffers.size());
-							if (table.entries[ost].size() < stage_plan.buffers.size()) break;
-							for (size_t bi = 0; bi < stage_plan.buffers.size(); ++bi) {
-								snapshot.buffers[bi]             = {};
-								snapshot.buffers[bi].dword_count = 4;
-								std::copy_n(table.entries[ost][bi].first.begin(), 4,
-								            snapshot.buffers[bi].dwords.begin());
-							}
-							bool ok = true;
-							const auto take_word = [&](uint32_t count,
-							                           ShaderRecompiler::IR::DescriptorValue& value) {
-								if (at + count > table.words.size()) {
-									ok = false;
-									return;
-								}
-								value             = {};
-								value.dword_count = count;
-								std::copy_n(table.words.begin() + static_cast<std::ptrdiff_t>(at), count,
-								            value.dwords.begin());
-								at += count;
-							};
-							const auto base_images = pair.plans[ost]->info.images.size();
-							snapshot.images.resize(base_images);
-							for (size_t ii = 0; ok && ii < base_images; ++ii) {
-								if (stage_plan.images[ii].count != 0) take_word(stage_plan.images[ii].count, snapshot.images[ii]);
-								else snapshot.images[ii] = {.dword_count = 8u};
-							}
-							snapshot.samplers.resize(stage_plan.samplers.size());
-							for (size_t si = 0; ok && si < stage_plan.samplers.size(); ++si)
-								take_word(stage_plan.samplers[si].count, snapshot.samplers[si]);
-							if (!ok) break;
-							snapshot.flattened_srt.clear();
-							uint32_t user_words = 0;
-							for (const auto reg: pair.programs[ost]->info.user_data_registers)
-								user_words =
-								    std::max<uint32_t>(user_words, reg - pair.programs[ost]->user_data_base + 1);
-							snapshot.user_data.assign(user_words, 0u);
-							snapshot.specialization_reads.clear();
-							snapshot.image_tables.clear();
-							snapshot.uniform_fill = {};
-							if (m_context.GetPipelineCache().SpecializeDirectResources(
-							        *pair.plans[ost], snapshot, table.specialization,
-							        pair.uses_image_heap ? &pair.tables[ost]->specialization : nullptr) &&
-							    table.specialization.buffers.size() ==
-							        pair.tables[ost]->specialization.buffers.size() &&
-							    table.specialization.buffers != pair.tables[ost]->specialization.buffers) {
-								next_buffers[ost] = table.specialization.buffers;
-							}
-						}
-						if (!next_buffers[0].empty() || !next_buffers[1].empty()) {
-							const auto write = CatalogWrite();
-							for (uint32_t ost = 0; ost < stages; ++ost) {
-								if (!next_buffers[ost].empty())
-									pair.override_buffers[ost] = std::move(next_buffers[ost]);
-							}
-							pair.respecialize = true;
-						}
 					}
 					return Spec::Refuse("blocks: another V# specialization"), false;
 				}
@@ -3656,6 +3584,13 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 					if (false && descriptor.GetSize() <= 0u) {
 						stride |= 0u;
 					}
+				}
+			}
+			for (size_t i = 0; i < result.buffers.size(); ++i) {
+				auto& buffer = result.buffers[i];
+				if ((buffer.packed_stride & (1u << 14u)) == 0u &&
+				    buffer.indirect_root == BufferResource::NoIndirectBuffer) {
+					buffer.packed_stride &= ~StructuredBufferBounds;
 				}
 			}
 			for (size_t i = 0; i < result.buffers.size() && i < 32; ++i) {
