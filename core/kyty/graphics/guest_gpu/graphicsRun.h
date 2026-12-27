@@ -283,6 +283,7 @@ private:
 	uint32_t                      m_pending_wide_count   = 0;
 	size_t                        m_pending_compact_size = PendingWriteCompactMin;
 	uint64_t                      m_pending_scan_count   = 0;
+	std::atomic_uint64_t          m_exec_wait_skips      = 0;
 	static constexpr uint64_t PendingWriteEnd(uint64_t address, uint64_t size) noexcept {
 		return size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	}
@@ -328,6 +329,7 @@ private:
 	friend class CommandProcessor;
 	friend class ReadbackExecutorGate;
 	friend struct GuestGpuPendingWriteTestAccess;
+	friend struct GuestGpuExecWaitTestAccess;
 };
 
 class ReadbackExecutorGate final {
