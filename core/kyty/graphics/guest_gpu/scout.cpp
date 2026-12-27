@@ -141,7 +141,7 @@ struct State {
 	std::array<std::vector<uint32_t>, 2> heap_words;
 };
 
-enum class Loss { None, Refused, Short, TooBig };
+enum class Loss { None, Refused, Short, TooBig, VSharpMismatch };
 
 Loss Evaluate(State& state, const View& view, std::span<const uint32_t> gs_user,
               std::span<const uint32_t> ps_user, Ticket& ticket) {
@@ -275,7 +275,7 @@ Loss Evaluate(State& state, const View& view, std::span<const uint32_t> gs_user,
 				uint64_t   address = 0;
 				bool       watched = false;
 				if (const auto loss = locate(get(op.args[0]), get(op.args[1]),
-				                             bounded ? get(op.args[3]) : get(op.args[2]), op.immediate, 1u, address,
+				                             bounded ? 0u : get(op.args[2]), op.immediate, 1u, address,
 				                             bounded, bounded ? get(op.args[2]) : 0u, watched);
 				    loss != Loss::None)
 					return loss;
@@ -311,6 +311,9 @@ Loss Evaluate(State& state, const View& view, std::span<const uint32_t> gs_user,
 			auto&                   entry = entries[i];
 			std::array<uint32_t, 4> fresh;
 			for (uint32_t w = 0; w < 4; ++w) fresh[w] = get(stage.buffer_words[4 * i + w]);
+			if (i < stage.buffer_checks.size() && !MatchesBufferCheck(stage.buffer_checks[i], fresh)) {
+				return Loss::VSharpMismatch;
+			}
 			if (entry.index == UINT32_MAX || entry.words != fresh) {
 				entry.words = fresh;
 				entry.index = static_cast<uint32_t>(XXH3_64bits(fresh.data(), sizeof(fresh)) & (ResolvedEntries - 1));
@@ -435,16 +438,56 @@ void Stop() {
 	g_retired.clear();
 }
 
-bool EvaluateAhead(const std::array<uint64_t, 3>& key, uint64_t key_hash, std::span<const uint32_t> gs_user,
-                   std::span<const uint32_t> ps_user, Ticket& ticket) {
-	static auto* const state = new State {};
-	bool               made  = false;
-	const auto*        view  = g_directory[key_hash & (DirectoryEntries - 1)].load(std::memory_order_seq_cst);
+bool MatchesBufferCheck(const BufferCheck& check, const std::array<uint32_t, 4>& words4) noexcept {
+	const bool runtime_fmt   = (check.flags & BufferCheck::RuntimeFormat) != 0u;
+	const bool vector_access = (check.flags & BufferCheck::VectorAccess) != 0u;
+	const bool formatted     = (check.flags & BufferCheck::Formatted) != 0u;
+	const bool zero_oob      = (check.flags & BufferCheck::ZeroStrideOob) != 0u;
+	const bool scalar        = (check.flags & BufferCheck::Scalar) != 0u;
+	const bool scalar_empty  = (check.flags & BufferCheck::ScalarEmpty) != 0u;
+	ShaderBufferResource descriptor;
+	std::copy_n(words4.begin(), 4, descriptor.fields);
+	if (descriptor.Type() != 0) descriptor = {};
+	auto       packed_stride = descriptor.PackedStride();
+	const auto stride        = packed_stride & 0x3fffu;
+	const bool swizzle       = stride != 0u && ((packed_stride >> 14u) & 1u) != 0u;
+	if (stride == 0u) {
+		packed_stride &= ~((1u << 14u) | (3u << 16u));
+	} else if (!swizzle) {
+		packed_stride &= ~(3u << 16u);
+	}
+	if (stride != 0u && descriptor.OutOfBounds() == 0u)
+		packed_stride |= ShaderRecompiler::IR::StructuredBufferBounds;
+	if (descriptor.OutOfBounds() == 3u)
+		packed_stride |= ShaderRecompiler::IR::ExactBufferBounds;
+	if (!vector_access) packed_stride = 0u;
+	const bool any_stride  = !swizzle && (check.flags & BufferCheck::AllowAnyStride) != 0u;
+	const auto stride_bits = any_stride ? ~0x3fffu : ~0u;
+	return (packed_stride & stride_bits) == (check.packed_stride & stride_bits) &&
+	       (runtime_fmt ||
+	        ((formatted ? static_cast<uint32_t>(descriptor.Format())
+	                    : static_cast<uint32_t>(Prospero::BufferFormat::kInvalid)) == check.descriptor_format &&
+	         (formatted ? descriptor.DstSelXYZW() : DstSel(4, 5, 6, 7)) == check.descriptor_swizzle)) &&
+	       (vector_access && descriptor.OutOfBounds() == 0u && stride == 0u) == zero_oob &&
+	       (scalar && descriptor.GetSize() == 0u) == scalar_empty;
+}
+
+EvaluateResult EvaluateAhead(const std::array<uint64_t, 3>& key, uint64_t key_hash,
+                             std::span<const uint32_t> gs_user, std::span<const uint32_t> ps_user,
+                             Ticket& ticket) {
+	static auto* const state  = new State {};
+	auto               result = EvaluateResult::Failed;
+	const auto*        view   = g_directory[key_hash & (DirectoryEntries - 1)].load(std::memory_order_seq_cst);
 	if (view != nullptr && view->key == key) {
-		made = Evaluate(*state, *view, gs_user, ps_user, ticket) == Loss::None;
+		const auto loss = Evaluate(*state, *view, gs_user, ps_user, ticket);
+		if (loss == Loss::None) {
+			result = EvaluateResult::Made;
+		} else if (loss == Loss::VSharpMismatch) {
+			result = EvaluateResult::VSharpMismatch;
+		}
 	}
 	Quiesce();
-	return made;
+	return result;
 }
 
 void EnterSubmission(uint64_t sequence) {

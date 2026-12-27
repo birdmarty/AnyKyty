@@ -2941,7 +2941,7 @@ void BufferCache::RecordUpload(std::span<const vk::BufferCopy> copies, vk::Buffe
 }
 
 void BufferCache::SynchronizeRanges(std::span<const std::pair<uint64_t, uint64_t>> ranges) {
-	if (!m_wait_labels.empty()) {
+	if (m_wait_label_count != 0) {
 		for (const auto& [address, bytes]: ranges) MaterializeWaitLabels(address, bytes);
 	}
 	if (m_span_copies.size() < ranges.size()) {
@@ -3707,6 +3707,61 @@ uint64_t BufferCache::WriteTicks::Latest(uint64_t begin, uint64_t end) const {
 	return cursor >= end ? latest : UINT64_MAX;
 }
 
+bool BufferCache::EraseWaitLabelWords(uint64_t begin, uint64_t end) {
+	if (m_wait_label_count == 0 || end <= begin) return false;
+	bool erased = false;
+	for (auto& map: m_wait_labels) {
+		if (map.empty()) continue;
+		auto it = map.lower_bound(begin);
+		if (it != map.begin() && std::prev(it)->second.end > begin) --it;
+		while (it != map.end() && it->first < end) {
+			const uint64_t r_begin   = it->first;
+			const auto     range     = it->second;
+			uint64_t       cut_begin = r_begin;
+			if (begin > r_begin) {
+				const uint64_t delta = begin - r_begin;
+				const uint64_t up    = (delta + sizeof(uint32_t) - 1u) & ~uint64_t {sizeof(uint32_t) - 1u};
+				if (up >= range.end - r_begin) {
+					++it;
+					continue;
+				}
+				cut_begin = r_begin + up;
+			}
+			uint64_t cut_end = range.end;
+			if (end < range.end) {
+				const uint64_t delta = end - r_begin;
+				const uint64_t up    = (delta + sizeof(uint32_t) - 1u) & ~uint64_t {sizeof(uint32_t) - 1u};
+				cut_end              = r_begin + up;
+			}
+			if (cut_begin >= cut_end) {
+				++it;
+				continue;
+			}
+			erased = true;
+			if (cut_begin == r_begin && cut_end == range.end) {
+				it = map.erase(it);
+				--m_wait_label_count;
+			} else if (cut_begin == r_begin) {
+				const auto hint = map.erase(it);
+				it              = map.emplace_hint(hint, cut_end, range);
+				++it;
+			} else if (cut_end == range.end) {
+				it->second.end = cut_begin;
+				++it;
+			} else {
+				it->second.end = cut_begin;
+				it             = map.emplace_hint(std::next(it), cut_end, range);
+				++m_wait_label_count;
+				++it;
+			}
+		}
+	}
+	if (m_wait_label_count == 0) {
+		m_wait_label_min_tick = UINT64_MAX;
+	}
+	return erased;
+}
+
 void BufferCache::NoteWaitLabel(uint64_t address, uint32_t bytes, uint64_t tick) {
 	if (m_resources != nullptr && bytes != 0 && m_resources->HasReplayedWrites()) {
 		m_resources->ApplyReplayedWrites(address, bytes);
@@ -3714,34 +3769,128 @@ void BufferCache::NoteWaitLabel(uint64_t address, uint32_t bytes, uint64_t tick)
 	if (bytes == 0) {
 		return;
 	}
-	auto it = m_wait_labels.lower_bound(address);
-	for (uint32_t offset = 0; offset < bytes; offset += sizeof(uint32_t)) {
-		const uint64_t addr = address + offset;
-		while (it != m_wait_labels.end() && it->first < addr) {
+	const uint64_t span = (uint64_t {bytes} + sizeof(uint32_t) - 1u) & ~uint64_t {sizeof(uint32_t) - 1u};
+	if (span == 0 || span > UINT64_MAX - address) {
+		return;
+	}
+	const uint64_t begin = address;
+	const uint64_t end   = address + span;
+	auto&          map   = m_wait_labels[address & 3u];
+	auto           it    = map.lower_bound(begin);
+	if (it != map.end() && it->first == begin && it->second.end == end && it->second.tick == tick) {
+		return;
+	}
+	if (it != map.begin() && std::prev(it)->second.end > begin) --it;
+	while (it != map.end() && it->first < end) {
+		const uint64_t r_begin = it->first;
+		const auto     range   = it->second;
+		if (range.end <= begin) {
 			++it;
+			continue;
 		}
-		if (it != m_wait_labels.end() && it->first == addr) {
-			it->second = tick;
+		if (r_begin < begin && range.end > end) {
+			if (range.tick == tick) {
+				if (tick < m_wait_label_min_tick) m_wait_label_min_tick = tick;
+				NoteWaitLabelFilter(address, span);
+				return;
+			}
+			it->second.end = begin;
+			map.emplace_hint(std::next(it), end, range);
+			++m_wait_label_count;
+			map.emplace_hint(std::next(it), begin, WaitLabelRange {end, tick});
+			++m_wait_label_count;
+			if (tick < m_wait_label_min_tick) m_wait_label_min_tick = tick;
+			NoteWaitLabelFilter(address, span);
+			return;
+		}
+		if (r_begin < begin) {
+			if (range.tick == tick) {
+				const uint64_t merged_end = std::max(range.end, end);
+				it->second.end            = merged_end;
+				auto next                 = std::next(it);
+				while (next != map.end() && next->first <= merged_end) {
+					if (next->second.end <= merged_end) {
+						next = map.erase(next);
+						--m_wait_label_count;
+					} else if (next->second.tick == tick) {
+						it->second.end = next->second.end;
+						map.erase(next);
+						--m_wait_label_count;
+						break;
+					} else if (next->first < merged_end) {
+						const auto tail = next->second;
+						const auto hint = map.erase(next);
+						map.emplace_hint(hint, merged_end, tail);
+						break;
+					} else {
+						break;
+					}
+				}
+				if (tick < m_wait_label_min_tick) m_wait_label_min_tick = tick;
+				NoteWaitLabelFilter(address, span);
+				return;
+			}
+			it->second.end = begin;
 			++it;
+		} else if (range.end > end) {
+			if (range.tick == tick) {
+				const auto hint = map.erase(it);
+				it              = map.emplace_hint(hint, begin, WaitLabelRange {range.end, tick});
+				if (it != map.begin() && std::prev(it)->second.end == begin && std::prev(it)->second.tick == tick) {
+					std::prev(it)->second.end = range.end;
+					map.erase(it);
+					--m_wait_label_count;
+				}
+				if (tick < m_wait_label_min_tick) m_wait_label_min_tick = tick;
+				NoteWaitLabelFilter(address, span);
+				return;
+			}
+			const auto hint = map.erase(it);
+			map.emplace_hint(hint, end, range);
+			it = map.emplace_hint(hint, begin, WaitLabelRange {end, tick});
+			++m_wait_label_count;
+			if (it != map.begin() && std::prev(it)->second.end == begin && std::prev(it)->second.tick == tick) {
+				std::prev(it)->second.end = end;
+				map.erase(it);
+				--m_wait_label_count;
+			}
+			if (tick < m_wait_label_min_tick) m_wait_label_min_tick = tick;
+			NoteWaitLabelFilter(address, span);
+			return;
 		} else {
-			it = m_wait_labels.emplace_hint(it, addr, tick);
-			++it;
+			it = map.erase(it);
+			--m_wait_label_count;
 		}
 	}
-	NoteWaitLabelFilter(address, bytes);
+	uint64_t merged_begin = begin;
+	uint64_t merged_end   = end;
+	it                    = map.lower_bound(begin);
+	if (it != map.begin() && std::prev(it)->second.end == merged_begin && std::prev(it)->second.tick == tick) {
+		const auto prev = std::prev(it);
+		merged_begin    = prev->first;
+		prev->second.end = merged_end;
+		if (it != map.end() && it->first == merged_end && it->second.tick == tick) {
+			prev->second.end = it->second.end;
+			map.erase(it);
+			--m_wait_label_count;
+		}
+	} else if (it != map.end() && it->first == merged_end && it->second.tick == tick) {
+		const uint64_t next_end = it->second.end;
+		const auto     hint     = map.erase(it);
+		map.emplace_hint(hint, merged_begin, WaitLabelRange {next_end, tick});
+	} else {
+		map.emplace_hint(it, merged_begin, WaitLabelRange {merged_end, tick});
+		++m_wait_label_count;
+	}
+	if (tick < m_wait_label_min_tick) m_wait_label_min_tick = tick;
+	NoteWaitLabelFilter(address, span);
 }
 
 void BufferCache::DropWaitLabels(uint64_t address, uint64_t bytes) {
-	if (m_wait_labels.empty() || bytes == 0) return;
+	if (m_wait_label_count == 0 || bytes == 0) return;
 	const auto end = bytes > UINT64_MAX - address ? UINT64_MAX : address + bytes;
 	if (!MayOverlapWaitLabels(address, end)) return;
-	bool erased = false;
-	auto it     = m_wait_labels.lower_bound(address);
-	while (it != m_wait_labels.end() && it->first + sizeof(uint32_t) <= end) {
-		it     = m_wait_labels.erase(it);
-		erased = true;
-	}
-	if (erased) {
+	if (EraseWaitLabelWords(address, end)) {
 		RebuildWaitLabelFilter();
 	}
 }
@@ -3756,44 +3905,38 @@ void BufferCache::MaterializeWaitLabels(uint64_t address, uint64_t bytes) {
 }
 
 void BufferCache::MaterializeWaitLabelsInSpans(std::span<const std::pair<uint64_t, uint64_t>> spans) {
-	if (m_wait_labels.empty() || spans.empty()) {
+	if (m_wait_label_count == 0 || spans.empty()) {
 		return;
 	}
-	uint64_t min_lbl = m_wait_labels.begin()->first;
-	uint64_t max_lbl = m_wait_labels.rbegin()->first + sizeof(uint32_t);
 	for (const auto& [begin, end]: spans) {
-		if (end <= begin || end <= min_lbl || begin >= max_lbl) {
+		if (end <= begin || end <= m_wait_label_min || begin >= m_wait_label_max) {
 			continue;
 		}
 		MaterializeWaitLabels(begin, end - begin);
-		if (m_wait_labels.empty()) {
+		if (m_wait_label_count == 0) {
 			return;
 		}
-		min_lbl = m_wait_labels.begin()->first;
-		max_lbl = m_wait_labels.rbegin()->first + sizeof(uint32_t);
 	}
 }
 
 void BufferCache::MaterializeWaitLabelsInSet(const RangeSet& set) {
-	if (m_wait_labels.empty() || set.Empty()) {
+	if (m_wait_label_count == 0 || set.Empty()) {
 		return;
 	}
-	const uint64_t first = m_wait_labels.begin()->first;
-	const uint64_t last  = m_wait_labels.rbegin()->first + sizeof(uint32_t);
-	if (!set.Intersects(first, last - first)) {
+	if (m_wait_label_max <= m_wait_label_min || !set.Intersects(m_wait_label_min, m_wait_label_max - m_wait_label_min)) {
 		return;
 	}
 	std::vector<std::pair<uint64_t, uint64_t>> ranges;
-	set.ForEachInRange(first, last - first, [&](uint64_t start, uint64_t stop) {
+	set.ForEachInRange(m_wait_label_min, m_wait_label_max - m_wait_label_min, [&](uint64_t start, uint64_t stop) {
 		ranges.emplace_back(start, stop);
 	});
 	MaterializeWaitLabelsInSpans(ranges);
 }
 
 bool BufferCache::MaterializePendingLabels(uint64_t address, uint64_t bytes) {
-	if (m_wait_labels.empty() || bytes == 0) return false;
+	if (m_wait_label_count == 0 || bytes == 0) return false;
 	const auto end   = bytes > UINT64_MAX - address ? UINT64_MAX : address + bytes;
-	const auto begin = Common::AlignDown(address, sizeof(uint32_t));
+	const auto begin = address >= 3u ? address - 3u : 0u;
 	if (!MayOverlapWaitLabels(begin, end)) return false;
 	bool       any   = false;
 	std::vector<StreamLabelRun> runs;
@@ -3809,36 +3952,98 @@ bool BufferCache::MaterializePendingLabels(uint64_t address, uint64_t bytes) {
 		runs.clear();
 		words.clear();
 	};
-	for (;;) {
-		const auto it = m_wait_labels.lower_bound(begin);
-		if (it == m_wait_labels.end() || it->first >= end) {
-			flush_runs();
-			if (any) RebuildWaitLabelFilter();
-			return any;
-		}
-		any = true;
-		const auto word_address = it->first;
-		m_wait_labels.erase(it);
-		const auto wait_info = m_scheduler.FindPendingWaitLabel(word_address, sizeof(uint32_t));
-		if (wait_info.label) {
-			if (!wait_info.label->gpu_ordered) {
-				const auto word = static_cast<uint32_t>(wait_info.label->value);
-				if (!runs.empty() && word_address == runs.back().address + runs.back().word_count * sizeof(uint32_t)) {
-					++runs.back().word_count;
-				} else {
-					runs.push_back({.address = word_address, .word_offset = words.size(), .word_count = 1});
+	for (auto& map: m_wait_labels) {
+		while (!map.empty()) {
+			auto it = map.lower_bound(begin);
+			if (it != map.begin() && std::prev(it)->second.end > begin) --it;
+			while (it != map.end() && it->first < end) {
+				const uint64_t r_begin   = it->first;
+				const auto     range     = it->second;
+				uint64_t       cut_begin = r_begin;
+				if (begin > r_begin) {
+					const uint64_t delta = begin - r_begin;
+					const uint64_t up    = (delta + sizeof(uint32_t) - 1u) & ~uint64_t {sizeof(uint32_t) - 1u};
+					if (up >= range.end - r_begin) {
+						++it;
+						continue;
+					}
+					cut_begin = r_begin + up;
 				}
-				words.push_back(word);
+				uint64_t cut_end = range.end;
+				if (end < range.end) {
+					const uint64_t delta = end - r_begin;
+					const uint64_t up    = (delta + sizeof(uint32_t) - 1u) & ~uint64_t {sizeof(uint32_t) - 1u};
+					cut_end              = r_begin + up;
+				}
+				if (cut_begin < cut_end) break;
+				++it;
 			}
-		} else if (wait_info.pending_tick != 0) {
-			flush_runs();
-			KYTY_FRAME_STAGE(Label);
-			if (wait_info.pending_tick == m_scheduler.CurrentTick()) {
-				Common::FrameProfile::Count(Common::FrameProfile::Counter::LabelSubmitPending);
+			if (it == map.end() || it->first >= end) break;
+			const uint64_t r_begin = it->first;
+			const auto     range   = it->second;
+			uint64_t       cut_begin = r_begin;
+			if (begin > r_begin) {
+				const uint64_t delta = begin - r_begin;
+				const uint64_t up    = (delta + sizeof(uint32_t) - 1u) & ~uint64_t {sizeof(uint32_t) - 1u};
+				cut_begin            = r_begin + up;
 			}
-			m_scheduler.WaitGuestWrites(word_address, sizeof(uint32_t));
+			uint64_t cut_end = range.end;
+			if (end < range.end) {
+				const uint64_t delta = end - r_begin;
+				const uint64_t up    = (delta + sizeof(uint32_t) - 1u) & ~uint64_t {sizeof(uint32_t) - 1u};
+				cut_end              = r_begin + up;
+			}
+			any = true;
+			if (cut_begin == r_begin && cut_end == range.end) {
+				map.erase(it);
+				--m_wait_label_count;
+			} else if (cut_begin == r_begin) {
+				const auto hint = map.erase(it);
+				map.emplace_hint(hint, cut_end, range);
+			} else if (cut_end == range.end) {
+				it->second.end = cut_begin;
+			} else {
+				it->second.end = cut_begin;
+				map.emplace_hint(std::next(it), cut_end, range);
+				++m_wait_label_count;
+			}
+			for (uint64_t word_address = cut_begin; word_address < cut_end; word_address += sizeof(uint32_t)) {
+				const auto wait_info = m_scheduler.FindPendingWaitLabel(word_address, sizeof(uint32_t));
+				if (wait_info.label) {
+					if (!wait_info.label->gpu_ordered) {
+						const auto word = static_cast<uint32_t>(wait_info.label->value);
+						if (!runs.empty() && word_address == runs.back().address + runs.back().word_count * sizeof(uint32_t)) {
+							++runs.back().word_count;
+						} else {
+							runs.push_back({.address = word_address, .word_offset = words.size(), .word_count = 1});
+						}
+						words.push_back(word);
+					}
+				} else if (wait_info.pending_tick != 0) {
+					flush_runs();
+					if (word_address + sizeof(uint32_t) < cut_end) {
+						const auto [ins, inserted] =
+						    map.emplace(word_address + sizeof(uint32_t), WaitLabelRange {cut_end, range.tick});
+						if (inserted) {
+							++m_wait_label_count;
+							if (range.tick < m_wait_label_min_tick) m_wait_label_min_tick = range.tick;
+						}
+						(void)ins;
+					}
+					KYTY_FRAME_STAGE(Label);
+					if (wait_info.pending_tick == m_scheduler.CurrentTick()) {
+						Common::FrameProfile::Count(Common::FrameProfile::Counter::LabelSubmitPending);
+					}
+					m_scheduler.WaitGuestWrites(word_address, sizeof(uint32_t));
+					break;
+				}
+			}
 		}
 	}
+	flush_runs();
+	if (m_wait_label_count == 0) m_wait_label_min_tick = UINT64_MAX;
+	if (any) RebuildWaitLabelFilter();
+	return any;
 }
 
 void BufferCache::WriteStreamLabel(uint64_t address, const void* data, uint64_t size) {
@@ -4506,10 +4711,25 @@ void BufferCache::UnmarkPagesWithoutGpuBytes(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::RecordMirrorCopies(CommandBuffer& command) {
-	if (!m_wait_labels.empty()) {
+	if (m_wait_label_count != 0) {
 		const auto oldest = m_scheduler.OldestPriorityTick();
-		if (std::erase_if(m_wait_labels, [oldest](const auto& word) { return word.second < oldest; }) != 0) {
-			RebuildWaitLabelFilter();
+		if (m_wait_label_min_tick < oldest) {
+			bool     erased   = false;
+			uint64_t next_min = UINT64_MAX;
+			for (auto& map: m_wait_labels) {
+				for (auto it = map.begin(); it != map.end();) {
+					if (it->second.tick < oldest) {
+						it = map.erase(it);
+						--m_wait_label_count;
+						erased = true;
+					} else {
+						if (it->second.tick < next_min) next_min = it->second.tick;
+						++it;
+					}
+				}
+			}
+			m_wait_label_min_tick = next_min;
+			if (erased) RebuildWaitLabelFilter();
 		}
 	}
 	if (!GuestGpu::IsGpuThread()) {
@@ -5698,20 +5918,24 @@ bool BufferCache::InsertCurrentGpuLineRangeLocked(uint64_t vaddr, uint64_t end) 
 		return true;
 	}
 	GpuLineRange* freed = nullptr;
+	bool          cleared_any = false;
 	for (auto& range: m_gpu_line_current_ranges) {
 		const auto rb = range.begin.load(std::memory_order_relaxed);
 		const auto re = range.end.load(std::memory_order_relaxed);
 		if (re != 0 && !m_gpu_modified_ranges.Intersects(rb, re - rb) &&
 		    (m_inflight_readbacks.empty() || InFlightReadbackTick(rb, re) == 0)) {
-			range.end.store(0, std::memory_order_release);
+			if (!cleared_any) {
+				m_gpu_line_gen.fetch_add(1, std::memory_order_acq_rel);
+				std::atomic_thread_fence(std::memory_order_acq_rel);
+				cleared_any = true;
+			}
+			range.end.store(0, std::memory_order_relaxed);
 			if (freed == nullptr) {
 				freed = &range;
 			}
 		}
 	}
 	if (freed != nullptr) {
-		m_gpu_line_gen.fetch_add(1, std::memory_order_acq_rel);
-		std::atomic_thread_fence(std::memory_order_acq_rel);
 		freed->begin.store(vaddr, std::memory_order_relaxed);
 		freed->end.store(end, std::memory_order_relaxed);
 		uint64_t new_min   = UINT64_MAX;

@@ -96,6 +96,7 @@ public:
 		return m_gpu_ordered_labels.load(std::memory_order_acquire) != 0;
 	}
 	void InvalidateGpuOrderedLabels(uint64_t address, uint64_t size);
+	[[nodiscard]] bool MayOverlapGuestWrite(uint64_t address, uint64_t size) const noexcept;
 	[[nodiscard]] uint64_t OldestPriorityTick();
 	[[nodiscard]] bool PriorityOperationsPendingThrough(uint64_t tick);
 	void DeferPriorityOperation(Common::UniqueFunction<void>&&                     operation,
@@ -274,6 +275,14 @@ private:
 	std::jthread                 m_priority_thread;
 	static constexpr uint32_t GuestWritePageShift      = 12;
 	static constexpr uint64_t MaxIndexedGuestWritePages = 16;
+	static constexpr size_t   GuestWriteFilterBuckets   = 4096;
+	static constexpr uint64_t GuestWriteFilterMaxPages  = 16;
+	static constexpr uint8_t  GuestWriteFilterNone      = 0;
+	static constexpr uint8_t  GuestWriteFilterPages     = 1;
+	static constexpr uint8_t  GuestWriteFilterWide      = 2;
+	static size_t GuestWriteFilterBucket(uint64_t page) noexcept {
+		return static_cast<size_t>((page ^ (page >> 12u)) & (GuestWriteFilterBuckets - 1u));
+	}
 	struct GuestWrite {
 		uint64_t tick  = 0;
 		uint64_t id    = 0;
@@ -288,7 +297,10 @@ private:
 		bool active        = false;
 		bool cancelled     = false;
 		bool can_supersede = false;
+		uint8_t filter_mode = GuestWriteFilterNone;
 	};
+	void AddGuestWriteFilter(GuestWrite& write) noexcept;
+	void RemoveGuestWriteFilter(const GuestWrite& write) noexcept;
 	struct GuestWriteSlot {
 		GuestWrite write;
 		uint32_t   prev  = UINT32_MAX;
@@ -317,6 +329,8 @@ private:
 	uint64_t                                           m_next_guest_write KYTY_GUARDED_BY(m_guest_writes_mutex) = 0;
 	uint32_t                                           m_guest_writes_waiters KYTY_GUARDED_BY(m_guest_writes_mutex) = 0;
 	std::atomic<size_t>                                m_guest_write_count {0};
+	std::array<std::atomic<uint32_t>, GuestWriteFilterBuckets> m_guest_write_page_counts {};
+	std::atomic<uint32_t>                              m_guest_write_wide_count {0};
 	std::unique_ptr<HostCopyQueue> m_host_copies;
 	SubmitHook                     m_submit_hook      = nullptr;
 	void*                          m_submit_hook_data = nullptr;

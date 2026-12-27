@@ -1339,6 +1339,49 @@ private:
 	friend struct PipelineCacheTestAccess;
 };
 
+void TableApplyBufferOverride(
+    std::vector<ShaderRecompiler::IR::ResourceSpecialization::Buffer>&       dst,
+    const std::vector<ShaderRecompiler::IR::ResourceSpecialization::Buffer>& override_buffers,
+    uint32_t                                                                 portable_mask);
+
+void TableApplyImageSamplerOverride(
+    ShaderRecompiler::IR::ResourceSpecialization&                                  dst,
+    const std::vector<ShaderRecompiler::IR::ResourceSpecialization::Image>&        override_images,
+    const std::vector<ShaderRecompiler::IR::ResourceSpecialization::Sampler>&      override_samplers);
+
+struct TableSpecTracker {
+	static constexpr uint32_t WindowLimit          = 1024u;
+	static constexpr uint32_t MinMisses            = 32u;
+	static constexpr uint8_t  MaxRespecializations = 3u;
+
+	uint32_t hits              = 0;
+	uint32_t misses            = 0;
+	uint8_t  respecializations = 0;
+
+	void NoteHit() noexcept {
+		if (hits + misses >= WindowLimit) {
+			hits >>= 1u;
+			misses >>= 1u;
+		}
+		++hits;
+	}
+
+	bool NoteMiss() noexcept {
+		if (hits + misses >= WindowLimit) {
+			hits >>= 1u;
+			misses >>= 1u;
+		}
+		++misses;
+		if (respecializations < MaxRespecializations && misses >= MinMisses && misses > hits * 2u) {
+			++respecializations;
+			return true;
+		}
+		return false;
+	}
+};
+
+[[nodiscard]] bool TablePlainTrianglePrimitive(Prospero::PrimitiveType type) noexcept;
+
 [[nodiscard]] bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t group_x,
                                             uint32_t group_y, uint32_t group_z, uint32_t mode,
                                             ShaderBufferResource& descriptor,

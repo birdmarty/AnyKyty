@@ -704,6 +704,60 @@ void CommandScheduler::DrainFlipCompletions() {
 }
 #endif
 
+bool CommandScheduler::MayOverlapGuestWrite(uint64_t address, uint64_t size) const noexcept {
+	if (size == 0 || m_guest_write_count.load(std::memory_order_acquire) == 0) {
+		return false;
+	}
+	if (m_guest_write_wide_count.load(std::memory_order_acquire) != 0) {
+		return true;
+	}
+	const uint64_t end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
+	if (end <= address) {
+		return false;
+	}
+	const uint64_t first = address >> GuestWritePageShift;
+	const uint64_t last  = (end - 1u) >> GuestWritePageShift;
+	if (last - first >= GuestWriteFilterMaxPages) {
+		return true;
+	}
+	for (uint64_t page = first; page <= last; ++page) {
+		if (m_guest_write_page_counts[GuestWriteFilterBucket(page)].load(std::memory_order_acquire) != 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void CommandScheduler::AddGuestWriteFilter(GuestWrite& write) noexcept {
+	write.filter_mode = GuestWriteFilterNone;
+	if (write.end <= write.begin) {
+		return;
+	}
+	const uint64_t first = write.begin >> GuestWritePageShift;
+	const uint64_t last  = (write.end - 1u) >> GuestWritePageShift;
+	if (last - first < GuestWriteFilterMaxPages) {
+		write.filter_mode = GuestWriteFilterPages;
+		for (uint64_t page = first; page <= last; ++page) {
+			m_guest_write_page_counts[GuestWriteFilterBucket(page)].fetch_add(1u, std::memory_order_release);
+		}
+	} else {
+		write.filter_mode = GuestWriteFilterWide;
+		m_guest_write_wide_count.fetch_add(1u, std::memory_order_release);
+	}
+}
+
+void CommandScheduler::RemoveGuestWriteFilter(const GuestWrite& write) noexcept {
+	if (write.filter_mode == GuestWriteFilterPages) {
+		const uint64_t first = write.begin >> GuestWritePageShift;
+		const uint64_t last  = (write.end - 1u) >> GuestWritePageShift;
+		for (uint64_t page = first; page <= last; ++page) {
+			m_guest_write_page_counts[GuestWriteFilterBucket(page)].fetch_sub(1u, std::memory_order_release);
+		}
+	} else if (write.filter_mode == GuestWriteFilterWide) {
+		m_guest_write_wide_count.fetch_sub(1u, std::memory_order_release);
+	}
+}
+
 uint32_t CommandScheduler::InsertGuestWriteLocked(GuestWrite&& write) {
 	uint32_t slot = 0;
 	if (!m_guest_write_free_slots.empty()) {
@@ -734,6 +788,7 @@ uint32_t CommandScheduler::InsertGuestWriteLocked(GuestWrite&& write) {
 	}
 	auto& entry = m_guest_write_slots[slot];
 	entry.write = std::move(write);
+	AddGuestWriteFilter(entry.write);
 	entry.prev  = m_guest_write_tail;
 	entry.next  = UINT32_MAX;
 	entry.alive = true;
@@ -788,6 +843,7 @@ void CommandScheduler::EraseGuestWriteLocked(uint32_t slot) {
 			}
 		}
 	}
+	RemoveGuestWriteFilter(entry.write);
 	entry.write = {};
 	entry.prev  = UINT32_MAX;
 	entry.next  = UINT32_MAX;
@@ -812,7 +868,7 @@ uint32_t CommandScheduler::AllocateGuestWriteSlot(uint64_t address, uint64_t siz
 }
 
 void CommandScheduler::InvalidateGpuOrderedLabels(uint64_t address, uint64_t size) {
-	if (size == 0 || !HasGpuOrderedLabels()) {
+	if (size == 0 || !HasGpuOrderedLabels() || !MayOverlapGuestWrite(address, size)) {
 		return;
 	}
 	const auto         end        = size > UINT64_MAX - address ? UINT64_MAX : address + size;
@@ -914,7 +970,7 @@ uint64_t CommandScheduler::NewestPendingGuestOperation(uint64_t address, uint64_
 #endif
 
 uint64_t CommandScheduler::PendingGuestTick(uint64_t address, uint64_t size) {
-	if (m_guest_write_count.load(std::memory_order_acquire) == 0) return 0;
+	if (!MayOverlapGuestWrite(address, size)) return 0;
 	const auto         end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	Common::ScopedLock lock(m_guest_writes_mutex);
 	if (end > address) {
@@ -962,7 +1018,7 @@ uint64_t CommandScheduler::PendingGuestTick(uint64_t address, uint64_t size) {
 
 CommandScheduler::GuestWriteFence CommandScheduler::PendingGuestWrites(uint64_t address, uint64_t size) {
 	GuestWriteFence fence;
-	if (m_guest_write_count.load(std::memory_order_acquire) == 0) return fence;
+	if (!MayOverlapGuestWrite(address, size)) return fence;
 	const auto         end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	Common::ScopedLock lock(m_guest_writes_mutex);
 	const auto         visit = [&](uint32_t slot) KYTY_REQUIRES(m_guest_writes_mutex) {
@@ -991,7 +1047,7 @@ CommandScheduler::GuestWriteFence CommandScheduler::PendingGuestWrites(uint64_t 
 
 CommandScheduler::GuestWriteFence CommandScheduler::PendingHostGuestWrites(uint64_t address, uint64_t size) {
 	GuestWriteFence fence;
-	if (m_guest_write_count.load(std::memory_order_acquire) == 0) return fence;
+	if (!MayOverlapGuestWrite(address, size)) return fence;
 	const auto         end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	Common::ScopedLock lock(m_guest_writes_mutex);
 	const auto         visit = [&](uint32_t slot) KYTY_REQUIRES(m_guest_writes_mutex) {
@@ -1117,7 +1173,7 @@ bool CommandScheduler::HasPendingGuestOperations(uint64_t address, uint64_t size
 }
 
 bool CommandScheduler::HasHostPendingGuestOperations(uint64_t address, uint64_t size) {
-	if (m_guest_write_count.load(std::memory_order_acquire) == 0) return false;
+	if (!MayOverlapGuestWrite(address, size)) return false;
 	const auto         end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	Common::ScopedLock lock(m_guest_writes_mutex);
 	if (end > address &&
@@ -1148,7 +1204,7 @@ bool CommandScheduler::HasHostPendingGuestOperations(uint64_t address, uint64_t 
 CommandScheduler::PendingWaitInfo CommandScheduler::FindPendingWaitLabel(uint64_t address,
                                                                          uint32_t size) {
 	PendingWaitInfo info;
-	if (m_guest_write_count.load(std::memory_order_acquire) == 0) return info;
+	if (!MayOverlapGuestWrite(address, size)) return info;
 	const auto         end = address + size;
 	Common::ScopedLock lock(m_guest_writes_mutex);
 	const auto         decode = [&](const GuestWrite& w) -> std::optional<PendingLabel> {

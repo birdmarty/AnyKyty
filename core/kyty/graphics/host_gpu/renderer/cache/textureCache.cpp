@@ -1379,6 +1379,7 @@ void TextureCache::RegisterImage(ImageId id) {
 	image.lru_id     = m_lru_cache.Insert(id, m_gc_tick);
 	image.lru_tick   = m_gc_tick;
 	const auto epoch = ++m_image_set_epoch;
+	++m_image_register_epoch;
 	m_image_set_changes[epoch % ImageSetChangeHistory] = {image.info.data.address,
 	                                                      image.info.data.size};
 	ForEachPage(image.info.data.address, image.info.data.size,
@@ -5392,6 +5393,11 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 		DropPendingMetaClears(image.info.data.address, image.info.data.size);
 		return;
 	}
+	if (full_image && (image.IsBufferModified() || image.IsCpuDirty()) &&
+	    image.info.metadata.compression == VideoOutCompression::Uncompressed &&
+	    image.info.samples == 1) {
+		(void)SettlePendingGuestWrites(image.info.data.address, image.info.data.size);
+	}
 	TrackImage(id);
 	if (!full_image && (image.IsBufferModified() || image.IsCpuDirty())) {
 		InitializeImage(id);
@@ -6938,8 +6944,14 @@ bool TextureCache::HasActiveOrGpuWrittenImages(uint64_t address, uint64_t size) 
 		    (m_slot_images[image.depth_id].IsGpuModified() ||
 		     m_slot_images[image.depth_id].readback_begin != 0 ||
 		     m_download_images.contains(image.depth_id));
+		const bool stale_cpu_overwritten =
+		    image.IsDefinitelyCpuDirty() && !image.IsPartiallyCpuDirty() &&
+		    !image.IsTracked() && !image.depth_id && image.info.samples == 1 &&
+		    image.info.metadata.compression == VideoOutCompression::Uncompressed;
+		const bool gpu_or_buf_active =
+		    (image.IsGpuModified() || image.IsBufferModified()) && !stale_cpu_overwritten;
 		active = !image.IsDefinitelyCpuDirty() || image.IsPartiallyCpuDirty() ||
-		         image.IsGpuModified() || image.IsBufferModified() ||
+		         gpu_or_buf_active ||
 		         image.binding.is_bound || image.binding.is_target ||
 		         image.binding.shader_write || image.HasPendingHtileClear() ||
 		         aliases_written_depth || image.readback_begin != 0 ||
