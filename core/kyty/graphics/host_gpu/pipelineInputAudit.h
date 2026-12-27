@@ -47,8 +47,14 @@ std::optional<uint64_t> Layout(const VkPipelineLayoutCreateInfo& info, Lookup lo
 	hash.Add(info.flags);
 	hash.Add(info.setLayoutCount);
 	for (uint32_t i = 0; i < info.setLayoutCount; ++i) {
+		if (info.pSetLayouts[i] == VK_NULL_HANDLE &&
+		    (info.flags & VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT) != 0) {
+			hash.Add(0);
+			continue;
+		}
 		const auto set = lookup(info.pSetLayouts[i]);
 		if (!set) return std::nullopt;
+		hash.Add(1);
 		hash.Add(*set);
 	}
 	hash.Add(info.pushConstantRangeCount);

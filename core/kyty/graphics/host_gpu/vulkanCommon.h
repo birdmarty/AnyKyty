@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fmt/format.h>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -54,6 +55,9 @@ void OpenRendererPipelineCache(vk::Device device, const vk::PhysicalDeviceProper
 void CloseRendererPipelineCache(vk::Device device);
 void CountShaderModules();
 [[nodiscard]] ShaderModuleTotals LiveShaderModules();
+[[nodiscard]] std::optional<std::pair<uint64_t, size_t>> ShaderModuleSpirvHash(vk::Device device,
+                                                                               vk::ShaderModule module);
+[[nodiscard]] std::optional<uint64_t> PipelineLayoutHash(vk::Device device, vk::PipelineLayout layout);
 
 }
 
