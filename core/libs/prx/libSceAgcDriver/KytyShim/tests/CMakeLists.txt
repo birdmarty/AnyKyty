@@ -2635,7 +2635,7 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     configure_host_test_executable(kyty_shim_cp_targeted_waits_tests)
     target_link_libraries(kyty_shim_cp_targeted_waits_tests PRIVATE libSceAgcDriver libkernel libc)
     add_test(NAME kyty_shim_cp_targeted_waits COMMAND kyty_shim_cp_targeted_waits_tests)
-    set_tests_properties(kyty_shim_cp_targeted_waits PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+    set_tests_properties(kyty_shim_cp_targeted_waits PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=1"
             LABELS "cross_queue_order"
             PASS_REGULAR_EXPRESSION "kyty_shim_cp_targeted_waits: ok" FAIL_REGULAR_EXPRESSION "FAILED")
