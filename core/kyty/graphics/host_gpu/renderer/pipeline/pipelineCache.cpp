@@ -2566,6 +2566,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		return nullptr;
 	};
 	bool source_changed = false;
+	bool entry_materialized = false;
 	if (entry != m_program_cache.end()) {
 		if (entry->second.skip_dispatch) {
 			if (entry->second.serve_runtime_samplers)
@@ -2730,6 +2731,11 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			}
 #endif
 		}
+#if defined(ANYPS5_KYTY)
+		entry_materialized = specialized && !failed;
+#else
+		entry_materialized = !failed;
+#endif
 	}
 #if defined(ANYPS5_KYTY)
 	if (entry == m_program_cache.end()) {
@@ -2744,6 +2750,9 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		if (entry == m_program_cache.end()) {
 			if (const auto* sister = serve_sampler_form()) return sister;
 		}
+	}
+	if (entry != m_program_cache.end() && !entry_materialized && !source_changed) {
+		return GetProgram(params, input_info, push_data_cursor, mode);
 	}
 	bool translating = false;
 	struct TranslateScope {
