@@ -208,8 +208,21 @@ void ManifestLog(fmt::format_string<Args...> format, Args&&... args) {
 
 template <class Body>
 bool RunDroppable(std::atomic<uint32_t>& dropped, bool from_assets, uint64_t shader_hash,
-                  uint64_t where, std::string_view what, Body&& body) {
-#if defined(__cpp_exceptions)
+                  uint64_t where, std::string_view what, Body&& body, bool optional = false) {
+#if defined(ANYPS5_KYTY)
+	if (!from_assets || !Config::PipelineManifestStrict()) {
+		if (Common::Fallback::Run("pipeline manifest record dropped after a fatal error", "RunDroppable",
+		                          shader_hash, where, optional, body)) {
+			return true;
+		}
+		ManifestLog("Pipeline manifest: dropping {}", what);
+		dropped.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	body();
+	return true;
+#elif defined(__cpp_exceptions)
+	(void)optional;
 	if (from_assets && Config::PipelineManifestStrict()) {
 		try {
 			body();
@@ -237,17 +250,7 @@ bool RunDroppable(std::atomic<uint32_t>& dropped, bool from_assets, uint64_t sha
 	dropped.fetch_add(1, std::memory_order_relaxed);
 	return false;
 #else
-#if defined(ANYPS5_KYTY)
-	if (!from_assets || !Config::PipelineManifestStrict()) {
-		if (Common::Fallback::Run("pipeline manifest record dropped after a fatal error", "RunDroppable",
-		                          shader_hash, where, body)) {
-			return true;
-		}
-		ManifestLog("Pipeline manifest: dropping {}", what);
-		dropped.fetch_add(1, std::memory_order_relaxed);
-		return false;
-	}
-#endif
+	(void)optional;
 	body();
 	return true;
 #endif
@@ -2725,7 +2728,7 @@ void PipelineCache::RunRegistrationPrecompile(uint64_t hash, std::span<const uin
 		const auto what = fmt::format("registration compute {:016x}", hash);
 		const bool prepared_ok = RunDroppable(state.dropped, false, hash, 0, what, [&] {
 			prepared = PrepareComputeModules(hash, code, header, {});
-		});
+		}, true);
 		if (!prepared_ok || prepared.modules.empty() || stop.stop_requested()) {
 			admitted.Reset();
 			if (!stop.stop_requested()) {
@@ -2806,7 +2809,7 @@ void PipelineCache::RunRegistrationPrecompile(uint64_t hash, std::span<const uin
 				}
 				module = BuildModule(key, options, std::move(translated), specialization, record.function_code,
 				                     record.push_data_cursor, spirv, plain_spirv, &build_refusal);
-			});
+			}, true);
 			if (!ran || stop.stop_requested()) {
 				if (!ran && last_reason.empty()) last_reason = "dropped_exception";
 				if (module) DestroyModule(*module);
@@ -2967,7 +2970,7 @@ void PipelineCache::RunRegistrationPrecompile(uint64_t hash, std::span<const uin
 			                             specialization);
 			module = BuildModule(generic_key, options, std::move(translated), specialization, {},
 			                     record.push_data_cursor, spirv, plain_spirv, &build_refusal);
-		});
+		}, true);
 		admitted.Reset();
 		if (!ran || !module || stop.stop_requested()) {
 			if (module) DestroyModule(*module);
