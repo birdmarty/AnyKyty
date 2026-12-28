@@ -1674,6 +1674,7 @@ private:
 	void RequestManifestSave(bool urgent);
 	void SaveManifestRecording();
 	void RecordManifestModuleForTest(const std::filesystem::path& path, ManifestModule module);
+	void SeedRegistrationQueueForTest(uint32_t compiled_count, bool hold_startup);
 	struct ManifestBacklog {
 		uint32_t modules         = 0;
 		uint32_t compute_modules = 0;

@@ -6398,8 +6398,11 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 				jobs.erase(selected);
 				if (!pipeline) state.TakeModuleCode(index, code, back_code);
 			} else if (take_reg && !state.reg_jobs.empty()) {
-				reg_job = std::move(state.reg_jobs.front());
-				state.reg_jobs.pop_front();
+				const auto smallest = std::min_element(
+				    state.reg_jobs.begin(), state.reg_jobs.end(),
+				    [](const auto& a, const auto& b) { return a.code.size() < b.code.size(); });
+				reg_job = std::move(*smallest);
+				state.reg_jobs.erase(smallest);
 			} else {
 				continue;
 			}
@@ -7874,6 +7877,19 @@ void PipelineCache::RecordManifestModuleForTest(const std::filesystem::path& pat
 	state.recorded.modules.push_back(std::move(module));
 	++state.added_modules;
 	state.dirty = true;
+}
+
+void PipelineCache::SeedRegistrationQueueForTest(uint32_t compiled_count, bool hold_startup) {
+	if (m_manifest == nullptr) {
+		return;
+	}
+	auto&            state = *m_manifest;
+	std::scoped_lock lock(state.mutex);
+	state.reg_compiled = compiled_count;
+	state.startup      = hold_startup;
+	if (!hold_startup) {
+		state.available.notify_all();
+	}
 }
 
 void PipelineCache::RequestManifestSave(bool urgent) {
