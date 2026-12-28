@@ -45,6 +45,7 @@ struct Profile {
 	bool shader_resource_min_lod = true;
 	bool mesh_lds_padding = false;
 	bool maximal_reconvergence = false;
+	bool maximal_reconvergence_with_ray_query = true;
 	bool subgroup_extended_types = false;
 	bool select_guarded_loads = false;
 };

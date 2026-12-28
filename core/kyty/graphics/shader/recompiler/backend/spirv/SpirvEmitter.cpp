@@ -96,7 +96,11 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	    program.info.uses_lds && state.lds_storage_class == spv::StorageClassWorkgroup;
 	DefineModule(state);
 	EmitProgram(state);
-	if (profile.maximal_reconvergence && (split_hints != nullptr || UsesSubgroupOperations(state.builder))) {
+	const bool allow_reconvergence =
+	    profile.maximal_reconvergence &&
+	    (profile.maximal_reconvergence_with_ray_query ||
+	     !state.builder.HasCapability(spv::CapabilityRayQueryKHR));
+	if (allow_reconvergence && (split_hints != nullptr || UsesSubgroupOperations(state.builder))) {
 		state.builder.RequireExtension("SPV_KHR_maximal_reconvergence");
 		state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeMaximallyReconvergesKHR);
 	}
