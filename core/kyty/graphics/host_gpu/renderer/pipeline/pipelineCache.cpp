@@ -6270,7 +6270,7 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 				                             m_graphics.pipeline_cache_lookup_enabled);
 			} else {
 #if defined(ANYPS5_KYTY)
-				if (!CreateGraphicsPipelineFast(pipeline, job.key, job.stages, &queue_optimized)) {
+				if ((job.native && !job.awaited) || !CreateGraphicsPipelineFast(pipeline, job.key, job.stages, &queue_optimized)) {
 					NoteDriverCacheWritten(false);
 					NotePipelineBinarySaved(false);
 					const auto whole = std::chrono::steady_clock::now();
