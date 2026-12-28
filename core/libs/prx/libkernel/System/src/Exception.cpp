@@ -314,7 +314,7 @@ bool CodeReadable(DWORD64 low, DWORD64 high) {
 bool StackWritable(DWORD64 low, DWORD64 high) {
     for (DWORD64 address = low; address < high;) {
         MEMORY_BASIC_INFORMATION info{};
-        if (!GuestArena::GuestPageTrackQuery_nid_no_patch(reinterpret_cast<void*>(address), &info)) return false;
+        if (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) != sizeof(info)) return false;
         if (info.State != MEM_COMMIT || (info.Protect & PAGE_GUARD) != 0 || (info.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) == 0) return false;
         address = reinterpret_cast<DWORD64>(info.BaseAddress) + info.RegionSize;
     }
@@ -405,7 +405,7 @@ void CALLBACK WaitingEntry(ULONG_PTR parameter) {
     if (!claimed) return;
     CONTEXT context{};
     RtlCaptureContext(&context);
-    DeliverRaise(handler, signum, context);
+    if (DeliverRaise(handler, signum, context)) TimedWait::NoteApcDelivered();
 }
 
 static_assert(HomeArea + 8 == 40, "Aps5RedirectedEntryStub finds the delivery 40 bytes above its stack pointer");
@@ -851,6 +851,7 @@ void DisarmReturnBreak(HANDLE native, ReturnArm& arm) {
 Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler, int signum, QueuedDelivery*& queued, ReturnArm* arm = nullptr) {
     alignas(16) Delivery delivery{handler, signum, {}, {}, SaveVectors ? 1u : 0u};
     const auto contextDeadline = std::chrono::steady_clock::now() + RetryLimit;
+    if (queued == nullptr) queued = new QueuedDelivery{handler, signum, thread};
     for (;;) {
         const LONG suspended = SuspendTarget(native);
         if (suspended == ThreadIsTerminating) return Attempt::Exited;
@@ -862,7 +863,7 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
             ResumeThread(native);
             return Attempt::Exited;
         }
-        if (queued != nullptr && queued->taken.load(std::memory_order_acquire)) {
+        if (queued->taken.load(std::memory_order_acquire)) {
             ResumeThread(native);
             return Attempt::Delivered;
         }
@@ -878,7 +879,6 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
             return Attempt::Host;
         }
         if (thread->waitCount.load(std::memory_order_seq_cst) > 0) {
-            if (queued == nullptr) queued = new QueuedDelivery{handler, signum, thread};
             const bool accepted = QueueWaitingDelivery(native, queued);
             ResumeThread(native);
             if (!accepted) throw std::runtime_error("sceKernelRaiseException: cannot queue delivery to the waiting thread");
@@ -892,7 +892,7 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
             return Attempt::Host;
         }
         if (running == CodeKind::Guest) {
-            if (queued != nullptr && queued->taken.exchange(true, std::memory_order_acq_rel)) {
+            if (queued->taken.exchange(true, std::memory_order_acq_rel)) {
                 ResumeThread(native);
                 return Attempt::Delivered;
             }
@@ -901,7 +901,6 @@ Attempt TryDeliver(Pthread thread, HANDLE native, GuestExceptionHandler handler,
         }
         bool postAfterResume = false;
         if (running == CodeKind::Host) {
-            if (queued == nullptr) queued = new QueuedDelivery{handler, signum, thread};
             postAfterResume = !queued->posted.exchange(true, std::memory_order_acq_rel);
             if (postAfterResume) queued->references.fetch_add(1, std::memory_order_acq_rel);
         }
@@ -1012,7 +1011,15 @@ bool RaiseOn(Pthread thread, GuestExceptionHandler handler, int signum) {
     QueuedDelivery* queued = nullptr;
     ReturnArm arm;
     for (;;) {
-        const auto attempt = TryDeliver(thread, native, handler, signum, queued, &arm);
+        Attempt attempt;
+        try {
+            attempt = TryDeliver(thread, native, handler, signum, queued, &arm);
+        } catch (...) {
+            DisarmReturnBreak(native, arm);
+            SettleQueued(queued);
+            ReleaseQueued(queued);
+            throw;
+        }
         if (attempt == Attempt::Delivered || attempt == Attempt::Exited) {
             DisarmReturnBreak(native, arm);
             SettleQueued(queued);
@@ -1304,6 +1311,8 @@ void ToHost(const GuestMcontext& m, mcontext_t& host) {
 
 
 #ifdef __linux__
+bool IsGuestElfCode(std::uintptr_t rip, bool signalSafe = false);
+bool IsGuestReturnSite(std::uintptr_t rip);
 bool GuestCode(std::uintptr_t rip);
 
 constexpr std::size_t RetrySlots = 1024;
@@ -1360,15 +1369,6 @@ struct ReturnFrame {
     std::uint64_t target;
 };
 static_assert(sizeof(ReturnFrame) == 136 && offsetof(ReturnFrame, target) == 128, "Aps5ReturnDeliveryStub pushes the registers in this order below the return target");
-
-struct ArmSearch {
-    std::uintptr_t rip;
-    std::uintptr_t slot;
-    std::uintptr_t target;
-    int frames;
-    bool started;
-    bool armed;
-};
 
 bool SyscallAt(std::uintptr_t address) {
     const auto* code = reinterpret_cast<const volatile unsigned char*>(address);
@@ -1435,47 +1435,86 @@ bool QueueRetry() {
     return false;
 }
 
-_Unwind_Reason_Code ArmStep(_Unwind_Context* context, void* argument) {
-    auto& search = *static_cast<ArmSearch*>(argument);
-    if (++search.frames > MaxArmFrames) return _URC_END_OF_STACK;
-    int beforeInstruction = 0;
-    const auto ip = static_cast<std::uintptr_t>(_Unwind_GetIPInfo(context, &beforeInstruction));
-    if (!search.started) {
-        if (ip == search.rip && beforeInstruction != 0) search.started = true;
-        return _URC_NO_REASON;
-    }
-    if (ip == reinterpret_cast<std::uintptr_t>(&Aps5ReturnDeliveryStub)) {
-        search.armed = true;
-        return _URC_END_OF_STACK;
-    }
-    if (GuestCode(ip)) {
-        search.slot = static_cast<std::uintptr_t>(_Unwind_GetCFA(context)) - sizeof(std::uintptr_t);
-        search.target = ip;
-        return _URC_END_OF_STACK;
-    }
-    return _URC_NO_REASON;
+bool ThreadStackEnd(const PthreadPrivate* self, std::uintptr_t rsp, std::uintptr_t& lowOut, std::uintptr_t& highOut) {
+    if (self == nullptr) return false;
+    const auto check = [&](const void* basePointer, std::size_t bytes, std::size_t skip) {
+        if (basePointer == nullptr || bytes <= skip) return false;
+        const auto rawLow = reinterpret_cast<std::uintptr_t>(basePointer);
+        if (skip > std::numeric_limits<std::uintptr_t>::max() - rawLow) return false;
+        const auto low = rawLow + skip;
+        const auto usable = bytes - skip;
+        if (usable > std::numeric_limits<std::uintptr_t>::max() - low) return false;
+        const auto end = low + usable;
+        if (end < 2 * sizeof(std::uintptr_t) || rsp < low || rsp >= end) return false;
+        lowOut = low;
+        highOut = end;
+        return true;
+    };
+    constexpr std::size_t GuardBytes = 0x4000;
+    return check(self->stackAddress, self->stackSize, 0) || check(self->guestStack, self->guestStackBytes, GuardBytes);
 }
 
-bool ArmReturn(const mcontext_t& host) {
+bool ArmReturn(const mcontext_t& host, const PthreadPrivate* self) {
     if (returnArmed.load()) return true;
-    ArmSearch search{static_cast<std::uintptr_t>(host.gregs[REG_RIP]), 0, 0, 0, false, false};
-    _Unwind_Backtrace(&ArmStep, &search);
-    if (search.armed) {
-        returnArmed.store(true);
-        return true;
+    const auto rsp = static_cast<std::uintptr_t>(host.gregs[REG_RSP]);
+    std::uintptr_t stackLow = 0;
+    std::uintptr_t stackHigh = 0;
+    if (!ThreadStackEnd(self, rsp, stackLow, stackHigh)) return false;
+    if (stackHigh < 2 * sizeof(std::uintptr_t)) return false;
+    std::uintptr_t slotAddress = 0;
+    std::uintptr_t target = 0;
+    bool walkedFrame = false;
+    auto fp = static_cast<std::uintptr_t>(host.gregs[REG_RBP]);
+    for (int frame = 0; slotAddress == 0 && frame < MaxArmFrames; ++frame) {
+        if ((fp & (sizeof(std::uintptr_t) - 1)) != 0 || fp < rsp || fp > stackHigh - 2 * sizeof(std::uintptr_t)) break;
+        const auto nextFp = *reinterpret_cast<const std::uintptr_t*>(fp);
+        const bool validChain = nextFp == 0 ||
+            ((nextFp & (sizeof(std::uintptr_t) - 1)) == 0 && nextFp > fp &&
+             nextFp <= stackHigh - 2 * sizeof(std::uintptr_t));
+        if (!validChain) break;
+        walkedFrame = true;
+        const auto returnSlot = fp + sizeof(std::uintptr_t);
+        const auto returnIp = *reinterpret_cast<const std::uintptr_t*>(returnSlot);
+        if (returnIp == reinterpret_cast<std::uintptr_t>(&Aps5ReturnDeliveryStub)) {
+            returnArmed.store(true);
+            return true;
+        }
+        if (returnIp >= stackLow && returnIp < stackHigh) {
+            if (nextFp <= fp) break;
+            fp = nextFp;
+            continue;
+        }
+        if (IsGuestReturnSite(returnIp)) {
+            slotAddress = returnSlot;
+            target = returnIp;
+            break;
+        }
+        if (nextFp <= fp) break;
+        fp = nextFp;
     }
-    if (search.slot == 0 || search.slot < static_cast<std::uintptr_t>(host.gregs[REG_RSP])) return false;
-    auto* slot = reinterpret_cast<std::uintptr_t*>(search.slot);
-    if (*slot != search.target) return false;
+    if (slotAddress == 0 && !walkedFrame && (rsp & (sizeof(std::uintptr_t) - 1)) == 0 && rsp <= stackHigh - sizeof(std::uintptr_t)) {
+        const auto topIp = *reinterpret_cast<const std::uintptr_t*>(rsp);
+        if (topIp == reinterpret_cast<std::uintptr_t>(&Aps5ReturnDeliveryStub)) {
+            returnArmed.store(true);
+            return true;
+        }
+        if (IsGuestReturnSite(topIp)) {
+            slotAddress = rsp;
+            target = topIp;
+        }
+    }
+    if (slotAddress == 0 || slotAddress < rsp) return false;
+    auto* slot = reinterpret_cast<std::uintptr_t*>(slotAddress);
+    if (*slot != target) return false;
     for (auto& arm : returnArms) {
-        if (arm.slot.load(std::memory_order_acquire) != search.slot) continue;
+        if (arm.slot.load(std::memory_order_acquire) != slotAddress) continue;
         arm.original.store(0, std::memory_order_relaxed);
         arm.slot.store(0, std::memory_order_release);
     }
     for (auto& arm : returnArms) {
         std::uintptr_t empty = 0;
-        if (!arm.slot.compare_exchange_strong(empty, search.slot, std::memory_order_acq_rel)) continue;
-        arm.original.store(search.target, std::memory_order_release);
+        if (!arm.slot.compare_exchange_strong(empty, slotAddress, std::memory_order_acq_rel)) continue;
+        arm.original.store(target, std::memory_order_release);
         *slot = reinterpret_cast<std::uintptr_t>(&Aps5ReturnDeliveryStub);
         returnArmed.store(true);
         return true;
@@ -1504,11 +1543,11 @@ bool PendingExpired() {
     return now - since >= ForceAfterNanos;
 }
 
-bool DeferUntilSafe(const mcontext_t& host) {
+bool DeferUntilSafe(const mcontext_t& host, const PthreadPrivate* self) {
     const auto rip = static_cast<std::uintptr_t>(host.gregs[REG_RIP]);
-    if (TimedWait::DeliveryAllowed() || GuestCode(rip) || InterruptedWait(host)) return false;
+    if (TimedWait::DeliveryAllowed() || GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(rip), 1) || IsGuestElfCode(rip, true) || InterruptedWait(host)) return false;
     if (PendingExpired()) return false;
-    ArmReturn(host);
+    ArmReturn(host, self);
     return QueueRetry();
 }
 
@@ -1580,7 +1619,7 @@ void Deliver(int signum, siginfo_t*, void* context) {
         QueueRetry();
         return;
     }
-    if (DeferUntilSafe(static_cast<ucontext_t*>(context)->uc_mcontext)) return;
+    if (DeferUntilSafe(static_cast<ucontext_t*>(context)->uc_mcontext, self)) return;
     TakeRaises(self);
 #else
     if (TimedWait::DeferDelivery(signum)) return;
@@ -1653,20 +1692,74 @@ bool Classify(int hostSignal, const mcontext_t& host, Fault& fault) {
     }
 }
 
-bool GuestCode(std::uintptr_t rip) {
-    if (GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(rip), 1)) return true;
+bool ReturnSiteInSegment(std::uintptr_t at, std::uintptr_t segmentStart) {
+    if (at < segmentStart + 2) return false;
+    const auto available = at - segmentStart;
+    const auto* code = reinterpret_cast<const std::uint8_t*>(at);
+    const auto callModrm = [](std::uint8_t modrm) { return (modrm & 0x38u) == 0x10u; };
+    if (available >= 5 && code[-5] == 0xe8u) return true;
+    if (available >= 2 && code[-2] == 0xffu && callModrm(code[-1]) && (code[-1] & 0xc0u) == 0xc0u) return true;
+    if (available >= 3 && code[-3] == 0xffu && callModrm(code[-2])) return true;
+    if (available >= 6 && code[-6] == 0xffu && callModrm(code[-5])) return true;
+    return available >= 7 && code[-7] == 0xffu && callModrm(code[-6]);
+}
+
+bool IsGuestElfCode(std::uintptr_t rip, bool signalSafe) {
+#ifdef LIBKERNEL_EXCEPTION_FIND_OBJECT
+    static_cast<void>(signalSafe);
+    dl_find_object object{};
+    if (_dl_find_object(reinterpret_cast<void*>(rip), &object) != 0) return false;
+    const link_map* native = object.dlfo_link_map;
+    if (!native) return false;
+    const std::string_view name = native->l_name ? native->l_name : "";
+    return name.empty() || name.ends_with(GuestModuleSuffix);
+#else
+    if (signalSafe) return false;
+    Dl_info symbol{};
+    link_map* native = nullptr;
+    if (!dladdr1(reinterpret_cast<const void*>(rip), &symbol, reinterpret_cast<void**>(&native), RTLD_DL_LINKMAP)) return false;
+    if (!native) return false;
+    const std::string_view name = native->l_name ? native->l_name : "";
+    return name.empty() || name.ends_with(GuestModuleSuffix);
+#endif
+}
+
+bool IsGuestReturnSite(std::uintptr_t rip) {
 #ifdef LIBKERNEL_EXCEPTION_FIND_OBJECT
     dl_find_object object{};
     if (_dl_find_object(reinterpret_cast<void*>(rip), &object) != 0) return false;
     const link_map* native = object.dlfo_link_map;
-#else
-    Dl_info symbol{};
-    link_map* native = nullptr;
-    if (!dladdr1(reinterpret_cast<const void*>(rip), &symbol, reinterpret_cast<void**>(&native), RTLD_DL_LINKMAP)) return false;
-#endif
-    if (!native) return false;
+    if (!native || object.dlfo_map_start == nullptr || object.dlfo_map_end <= object.dlfo_map_start) return false;
     const std::string_view name = native->l_name ? native->l_name : "";
-    return name.empty() || name.ends_with(GuestModuleSuffix);
+    if (!name.empty() && !name.ends_with(GuestModuleSuffix)) return false;
+    const auto mapStart = reinterpret_cast<std::uintptr_t>(object.dlfo_map_start);
+    const auto mapEnd = reinterpret_cast<std::uintptr_t>(object.dlfo_map_end);
+    const auto mapSize = mapEnd - mapStart;
+    if (mapSize < sizeof(ElfW(Ehdr))) return false;
+    const auto* ehdr = reinterpret_cast<const ElfW(Ehdr)*>(mapStart);
+    if (ehdr->e_ident[EI_MAG0] != ELFMAG0 || ehdr->e_ident[EI_MAG1] != ELFMAG1 ||
+        ehdr->e_ident[EI_MAG2] != ELFMAG2 || ehdr->e_ident[EI_MAG3] != ELFMAG3) return false;
+    if (ehdr->e_phentsize != sizeof(ElfW(Phdr)) || ehdr->e_phoff > mapSize) return false;
+    if (ehdr->e_phnum > (mapSize - ehdr->e_phoff) / sizeof(ElfW(Phdr))) return false;
+    const auto* phdrs = reinterpret_cast<const ElfW(Phdr)*>(mapStart + ehdr->e_phoff);
+    const auto loadBias = static_cast<std::uintptr_t>(native->l_addr);
+    for (std::uint16_t i = 0; i < ehdr->e_phnum; ++i) {
+        if (phdrs[i].p_type != PT_LOAD || (phdrs[i].p_flags & PF_X) == 0) continue;
+        const auto segStart = loadBias + static_cast<std::uintptr_t>(phdrs[i].p_vaddr);
+        const auto segSize = static_cast<std::uintptr_t>(phdrs[i].p_memsz);
+        if (segSize == 0 || segStart > std::numeric_limits<std::uintptr_t>::max() - segSize) continue;
+        const auto segEnd = segStart + segSize;
+        if (rip >= segStart && rip < segEnd) return ReturnSiteInSegment(rip, segStart);
+    }
+    return false;
+#else
+    static_cast<void>(rip);
+    return false;
+#endif
+}
+
+bool GuestCode(std::uintptr_t rip) {
+    return GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(rip), 1) || IsGuestElfCode(rip, false);
 }
 
 void ChainFault(int hostSignal, siginfo_t* info, void* context) {
