@@ -501,6 +501,8 @@ struct PipelineCache::ManifestState {
 	    ManifestAdmission::PromotedDriverJobs};
 	uint32_t                            deferred_compiles    = 0;
 	uint32_t                            first_use_loads      = 0;
+	mutable std::mutex                  archive_tiers_mutex;
+	std::unordered_map<uint64_t, uint8_t> archive_tiers;
 	std::unordered_set<uint64_t>        uncached_compute;
 	const std::deque<AsyncPipelineJob>* restore_jobs         = nullptr;
 	bool                                defer_before_lookups = false;
@@ -1281,14 +1283,23 @@ void PipelineCache::DestroyPreparedPipeline(Pipeline& pipeline) const {
 }
 
 uint32_t PipelineCache::UseRank(uint64_t program_hash) const {
-	if (m_use_order == nullptr) {
-		return NoRank;
+	bool    is_mapped = false;
+	uint8_t tier      = 255u;
+	if (m_use_order != nullptr) {
+		if (const auto found = m_use_order->rank.find(program_hash); found != m_use_order->rank.end()) {
+			return ResolveProgramUseRank(true, found->second, false, 255u, MappedRank, ArchiveRankBase, NoRank);
+		}
+		std::scoped_lock lock(m_use_order->mapped_mutex);
+		is_mapped = m_use_order->mapped.contains(program_hash);
 	}
-	if (const auto found = m_use_order->rank.find(program_hash); found != m_use_order->rank.end()) {
-		return found->second;
+	if (!is_mapped && m_manifest != nullptr) {
+		std::scoped_lock lock(m_manifest->archive_tiers_mutex);
+		if (const auto found = m_manifest->archive_tiers.find(program_hash);
+		    found != m_manifest->archive_tiers.end()) {
+			tier = found->second;
+		}
 	}
-	std::scoped_lock lock(m_use_order->mapped_mutex);
-	return m_use_order->mapped.contains(program_hash) ? MappedRank : NoRank;
+	return ResolveProgramUseRank(false, 0u, is_mapped, tier, MappedRank, ArchiveRankBase, NoRank);
 }
 
 void PipelineCache::DecideRuntimeStrides(std::span<PipelineManifest*> manifests) {
@@ -3047,7 +3058,7 @@ bool PipelineCache::ProvideCode(uint64_t hash, std::span<const uint32_t> code, b
 		}
 		auto& entry = found->second;
 		const auto mapped_first = [&](uint32_t index) {
-			if (state.module_rank[index] != NoRank) {
+			if (state.module_rank[index] <= MappedRank) {
 				return false;
 			}
 			state.module_rank[index] = MappedRank;
@@ -4904,7 +4915,8 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
                                 std::span<const std::filesystem::path> images = {},
                                 std::vector<std::filesystem::path>* deferred = nullptr,
                                 bool follow_symlinks = false,
-                                std::vector<std::filesystem::path>* deferred_paks = nullptr) {
+                                std::vector<std::filesystem::path>* deferred_paks = nullptr,
+                                const std::function<void(uint8_t)>& on_archive_tier = {}) {
 	constexpr uint32_t SampleFiles = 32;
 	constexpr uint64_t SampleBytes = 256ull << 20u;
 	constexpr uint32_t Piece   = 64u << 20u;
@@ -5074,7 +5086,13 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
 		}
 		return toc;
 	};
-	std::unordered_set<std::string> iostore_read;
+	struct QueuedIoStore {
+		std::filesystem::path              toc_path;
+		std::vector<std::filesystem::path> files;
+	};
+	std::unordered_set<std::string>            iostore_read;
+	std::unordered_map<std::string, size_t>    iostore_queued_idx;
+	std::vector<QueuedIoStore>                 iostore_queued;
 	std::vector<uint8_t>            toc;
 	const auto                      search_iostore = [&](const std::filesystem::path& toc_path) {
 		Common::File toc_file;
@@ -5297,11 +5315,19 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
 			}
 			if (extension == ".ucas" || extension == ".utoc") {
 				const auto toc_path = iostore_toc(path);
-				if (iostore_read.contains(Common::PathToString(toc_path))) {
+				const auto toc_key  = Common::PathToString(toc_path);
+				if (!on_archive_tier && iostore_read.contains(toc_key)) continue;
+				if (on_archive_tier) {
+					auto [it, inserted] = iostore_queued_idx.try_emplace(toc_key, iostore_queued.size());
+					if (inserted) {
+						iostore_queued.push_back({toc_path, {path}});
+					} else {
+						iostore_queued[it->second].files.push_back(path);
+					}
 					continue;
 				}
 				if (search_iostore(toc_path)) {
-					iostore_read.insert(Common::PathToString(toc_path));
+					iostore_read.insert(toc_key);
 					continue;
 				}
 				stats.unresolved_containers++;
@@ -5377,6 +5403,26 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
 			at = std::max(at + ProbeStride, read);
 		}
 		kind->probed = provided() != before ? 0 : kind->probed + 1;
+	}
+	if (!iostore_queued.empty() && !stop.stop_requested() && !nothing_missing()) {
+		std::ranges::stable_sort(iostore_queued, [](const QueuedIoStore& a, const QueuedIoStore& b) {
+			return UnrealArchivePriorityTier(Common::PathToString(a.toc_path)) <
+			       UnrealArchivePriorityTier(Common::PathToString(b.toc_path));
+		});
+		for (const auto& item: iostore_queued) {
+			if (stop.stop_requested()) break;
+			if (on_archive_tier) on_archive_tier(UnrealArchivePriorityTier(Common::PathToString(item.toc_path)));
+			if (!search_iostore(item.toc_path)) {
+				stats.unresolved_containers++;
+				if (exhaustive) {
+					for (const auto& orig: item.files) {
+						if (stop.stop_requested()) break;
+						scan_file(orig, false);
+					}
+				}
+			}
+		}
+		if (on_archive_tier) on_archive_tier(255u);
 	}
 	return stats;
 }
@@ -5613,6 +5659,7 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 	std::unordered_set<uint64_t>                        seen_programs;
 	std::unordered_set<uint64_t>                        recipe_hashes;
 	std::unordered_map<uint64_t, std::vector<uint32_t>> recipe_code;
+	std::unordered_map<uint64_t, uint8_t>               code_archive_tiers;
 	std::vector<std::vector<uint32_t>>                  leaf_functions;
 	size_t                                              leaf_bytes = 0;
 	constexpr size_t                                    MaxLeafFunctions = 2048;
@@ -5637,16 +5684,25 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 		return XXH3_64bits(raw, sizeof(raw));
 	};
 	const auto merge_findings = [&](std::vector<ExtractedComputeRecipe>&                       local_recipes,
-	                                std::vector<std::pair<uint64_t, std::vector<uint32_t>>>& local_programs) {
+	                                std::vector<std::pair<uint64_t, std::vector<uint32_t>>>& local_programs,
+	                                uint8_t                                                  archive_tier = 255u) {
 		if (local_recipes.empty() && local_programs.empty()) return;
 		std::scoped_lock lock(merge_mutex);
 		for (const auto& recipe: local_recipes) {
 			recipe_hashes.insert(recipe.code_hash);
+			if (archive_tier < 255u) {
+				auto [it, inserted] = code_archive_tiers.try_emplace(recipe.code_hash, archive_tier);
+				if (!inserted && archive_tier < it->second) it->second = archive_tier;
+			}
 			if (seen_recipe_keys.insert(recipe_key(recipe)).second) {
 				unique_recipes.push_back(recipe);
 			}
 		}
 		for (auto& [hash, words]: local_programs) {
+			if (archive_tier < 255u) {
+				auto [it, inserted] = code_archive_tiers.try_emplace(hash, archive_tier);
+				if (!inserted && archive_tier < it->second) it->second = archive_tier;
+			}
 			const bool is_new    = seen_programs.insert(hash).second;
 			const bool need_code = recipe_hashes.contains(hash) && !recipe_code.contains(hash);
 			if (!is_new && !need_code) continue;
@@ -5668,6 +5724,7 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 	};
 	std::vector<ExtractedComputeRecipe>                       main_recipes;
 	std::vector<std::pair<uint64_t, std::vector<uint32_t>>>   main_programs;
+	uint8_t                                                   active_archive_tier = 255u;
 	const auto search = [&](std::span<const uint8_t> chunk) {
 		touch_progress();
 		ExtractComputeRecipesFromBytes(chunk, main_recipes);
@@ -5677,7 +5734,7 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 			std::memcpy(words.data(), program.data(), program.size());
 			main_programs.emplace_back(hash, std::move(words));
 		});
-		merge_findings(main_recipes, main_programs);
+		merge_findings(main_recipes, main_programs, active_archive_tier);
 		return found;
 	};
 	const auto on_packaged = [&](std::span<const uint8_t> bytes) {
@@ -5708,10 +5765,11 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 		                             return seen_programs.size();
 	                             },
 	                             [&] { return seen_programs.size(); }, on_packaged, true, {}, &raw_files, true,
-	                             &pak_files);
+	                             &pak_files, [&](uint8_t tier) { active_archive_tier = tier; });
 	if (stop.stop_requested()) return false;
 
-	const auto scan_unreal_archive_parallel = [&](std::span<const uint8_t> archive_bytes) -> bool {
+	const auto scan_unreal_archive_parallel = [&](std::span<const uint8_t> archive_bytes,
+	                                              uint8_t                  archive_tier) -> bool {
 		struct ShaderSlice {
 			std::span<const uint8_t> stored;
 			uint32_t                 uncompressed = 0;
@@ -5760,11 +5818,11 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 					local_programs.emplace_back(hash, std::move(words));
 				});
 				if (local_programs.size() >= 256u || local_recipes.size() >= 256u) {
-					merge_findings(local_recipes, local_programs);
+					merge_findings(local_recipes, local_programs, archive_tier);
 				}
 			}
 			if (!local_recipes.empty() || !local_programs.empty()) {
-				merge_findings(local_recipes, local_programs);
+				merge_findings(local_recipes, local_programs, archive_tier);
 			}
 		};
 		if (workers == 1) {
@@ -5779,6 +5837,9 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 		return true;
 	};
 
+	std::ranges::stable_sort(pak_files, [](const std::filesystem::path& a, const std::filesystem::path& b) {
+		return UnrealArchivePriorityTier(Common::PathToString(a)) < UnrealArchivePriorityTier(Common::PathToString(b));
+	});
 	for (const auto& pak_path: pak_files) {
 		if (stop.stop_requested()) return false;
 		touch_progress();
@@ -5814,7 +5875,8 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 				continue;
 			}
 			++stats.files;
-			if (!scan_unreal_archive_parallel(archive_bytes)) {
+			if (!scan_unreal_archive_parallel(archive_bytes,
+			                                  UnrealArchivePriorityTier(Common::PathToString(pak_path)))) {
 				++stats.unresolved_containers;
 				raw_files.push_back(pak_path);
 			}
@@ -5827,6 +5889,7 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 			continue;
 		}
 		++stats.files;
+		std::vector<size_t>  archive_indices;
 		std::vector<size_t>  asset_indices;
 		std::vector<uint8_t> entry_data;
 		std::vector<uint8_t> inflated;
@@ -5837,19 +5900,33 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 				continue;
 			}
 			if (entry.is_manifest || entry.is_archive) {
-				std::span<const uint8_t> payload;
-				if (!ReadUnrealPakEntryBytes(toc, entry, read_seq, entry_data, inflated, payload)) {
-					if (entry.is_archive) ++stats.unresolved_container_blocks;
-					continue;
-				}
-				if (entry.is_manifest) {
-					on_packaged(payload);
-				} else if (!scan_unreal_archive_parallel(payload)) {
-					++stats.unresolved_container_blocks;
-				}
+				archive_indices.push_back(i);
 				continue;
 			}
 			asset_indices.push_back(i);
+		}
+		const uint8_t pak_tier = UnrealArchivePriorityTier(Common::PathToString(pak_path));
+		std::ranges::stable_sort(archive_indices, [&](size_t a, size_t b) {
+			const auto& ea = toc.entries[a];
+			const auto& eb = toc.entries[b];
+			if (ea.is_manifest != eb.is_manifest) {
+				return ea.is_manifest;
+			}
+			return UnrealArchivePriorityTier(ea.name, pak_tier) < UnrealArchivePriorityTier(eb.name, pak_tier);
+		});
+		for (const size_t i: archive_indices) {
+			if (stop.stop_requested()) break;
+			const auto& entry = toc.entries[i];
+			std::span<const uint8_t> payload;
+			if (!ReadUnrealPakEntryBytes(toc, entry, read_seq, entry_data, inflated, payload)) {
+				if (entry.is_archive) ++stats.unresolved_container_blocks;
+				continue;
+			}
+			if (entry.is_manifest) {
+				on_packaged(payload);
+			} else if (!scan_unreal_archive_parallel(payload, UnrealArchivePriorityTier(entry.name, pak_tier))) {
+				++stats.unresolved_container_blocks;
+			}
 		}
 		if (!asset_indices.empty() && !stop.stop_requested()) {
 			std::atomic<size_t>   next_entry {0};
@@ -5903,11 +5980,11 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 					scan_buf(payload);
 					FindCompressedShaders(payload, local_lz4, [&](std::span<const uint8_t> shader) { scan_buf(shader); });
 					if (local_programs.size() >= 256u || local_recipes.size() >= 256u) {
-						merge_findings(local_recipes, local_programs);
+						merge_findings(local_recipes, local_programs, pak_tier);
 					}
 				}
 				if (!local_recipes.empty() || !local_programs.empty()) {
-					merge_findings(local_recipes, local_programs);
+					merge_findings(local_recipes, local_programs, pak_tier);
 				}
 			};
 			if (workers == 1) {
@@ -6233,6 +6310,16 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 		}
 	}
 
+	if (!code_archive_tiers.empty()) {
+		const auto archive_tier_of = [&](const ManifestModule& mod) {
+			const auto it = code_archive_tiers.find(mod.code_hash);
+			return it != code_archive_tiers.end() ? it->second : uint8_t {255u};
+		};
+		std::ranges::stable_sort(compute_modules, [&](const ManifestModule& lhs, const ManifestModule& rhs) {
+			return archive_tier_of(lhs) < archive_tier_of(rhs);
+		});
+	}
+
 	const auto compute_path = state.auto_precook_dir / (state.auto_precook_stem + ".compute.kpm");
 	const uint64_t packaged_modules   = packaged.modules.size();
 	const uint64_t packaged_pipelines = packaged.pipelines.size();
@@ -6291,10 +6378,41 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 		}
 	}
 	if (!combined.modules.empty() || !combined.pipelines.empty() || !combined.tessellation_layouts.empty()) {
+		if (!code_archive_tiers.empty()) {
+			std::scoped_lock lock(state.archive_tiers_mutex);
+			for (const auto& [hash, tier]: code_archive_tiers) {
+				if (tier >= 255u) continue;
+				auto [it, inserted] = state.archive_tiers.try_emplace(hash, tier);
+				if (!inserted && tier < it->second) it->second = tier;
+			}
+			for (const auto& mod: combined.modules) {
+				uint8_t tier = 255u;
+				if (const auto it = code_archive_tiers.find(mod.code_hash); it != code_archive_tiers.end()) {
+					tier = std::min(tier, it->second);
+				}
+				if (mod.back_hash != 0u) {
+					if (const auto it = code_archive_tiers.find(mod.back_hash); it != code_archive_tiers.end()) {
+						tier = std::min(tier, it->second);
+					}
+				}
+				if (tier >= 255u) continue;
+				const auto prog_hash = mod.ProgramHash();
+				auto [pit, pinserted] = state.archive_tiers.try_emplace(prog_hash, tier);
+				if (!pinserted && tier < pit->second) pit->second = tier;
+			}
+		}
 		const std::string source_label =
 		    wrote_manifest && has_persisted ? Common::PathToString(compute_path) : Common::PathToString(canonical_root);
 		AddManifestRecords(combined, source_label);
+		std::unordered_set<uint64_t> provided_hashes;
+		for (const auto& mod: compute_modules) {
+			if (!provided_hashes.insert(mod.code_hash).second) continue;
+			if (const auto it = recipe_code.find(mod.code_hash); it != recipe_code.end()) {
+				ProvideCode(it->first, it->second, false);
+			}
+		}
 		for (const auto& [hash, words]: recipe_code) {
+			if (!provided_hashes.insert(hash).second) continue;
 			ProvideCode(hash, words, false);
 		}
 		std::unordered_set<uint64_t> still_missing;
