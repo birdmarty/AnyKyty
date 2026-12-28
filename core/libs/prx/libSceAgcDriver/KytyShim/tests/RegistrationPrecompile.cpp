@@ -352,6 +352,30 @@ void RunTests(GraphicContext& graphics) {
 		cache.reset();
 		Check(true, "burst registration followed by immediate PipelineCache teardown completed cleanly");
 	}
+
+	{
+		std::error_code ec;
+		fs::remove_all("_PipelineCache", ec);
+		PipelineCache  cache(graphics, &heap, {}, true, 2, 2);
+		ComputeFixture cs_fatal(1, 64, 1, 1, 2, true);
+		cs_fatal.code            = {0xc0000000u, 0xbf810000u};
+		const uint64_t addr      = reinterpret_cast<uintptr_t>(cs_fatal.code.data());
+		cs_fatal.sh_regs[3]      = {0x20cu, static_cast<uint32_t>(addr >> 8u)};
+		cs_fatal.sh_regs[4]      = {0x20du, static_cast<uint32_t>((addr >> 40u) & 0xffu)};
+		cs_fatal.hw.cs_regs.data_addr = addr;
+		cs_fatal.shader.code     = cs_fatal.code.data();
+		cs_fatal.shader.shader_size = static_cast<uint32_t>(cs_fatal.code.size() * sizeof(uint32_t));
+		uint32_t done            = 0;
+		uint32_t total           = 0;
+		bool     memory_paused   = false;
+		Check(cache.WaitForStartupManifest(100ms, done, total, memory_paused), "startup released before fatal cs");
+		const auto st_before = cache.GetRegistrationPrecompileStats();
+		AgcDriverRegisterShader_nid_postfix(&cs_fatal.shader);
+		Check(cache.WaitForRegistrationPrecompile(10s), "fatal compute registration drained");
+		const auto st_after = cache.GetRegistrationPrecompileStats();
+		Check(st_after.failed == st_before.failed + 1u,
+		      "fatal speculative registration compute shader is contained and counted as failed");
+	}
 }
 
 }
