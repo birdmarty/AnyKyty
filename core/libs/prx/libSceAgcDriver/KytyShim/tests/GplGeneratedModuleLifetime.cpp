@@ -90,6 +90,93 @@ constexpr std::array<uint32_t, 112> PerVertexPixelSpirv {
 	0x00000008u, 0x00000011u, 0x00000010u, 0x0003003eu, 0x00000003u, 0x00000011u, 0x000100fdu, 0x00010038u,
 };
 
+constexpr std::array<uint32_t, 274> TriangleVertexSpirv {
+	0x07230203u, 0x00010600u, 0x0008000bu, 0x00000029u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+	0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+	0x0007000fu, 0x00000000u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000cu, 0x0000001fu, 0x00030003u,
+	0x00000002u, 0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00030005u, 0x00000009u,
+	0x00000070u, 0x00060005u, 0x0000000cu, 0x565f6c67u, 0x65747265u, 0x646e4978u, 0x00007865u, 0x00060005u,
+	0x0000001du, 0x505f6c67u, 0x65567265u, 0x78657472u, 0x00000000u, 0x00060006u, 0x0000001du, 0x00000000u,
+	0x505f6c67u, 0x7469736fu, 0x006e6f69u, 0x00070006u, 0x0000001du, 0x00000001u, 0x505f6c67u, 0x746e696fu,
+	0x657a6953u, 0x00000000u, 0x00070006u, 0x0000001du, 0x00000002u, 0x435f6c67u, 0x4470696cu, 0x61747369u,
+	0x0065636eu, 0x00070006u, 0x0000001du, 0x00000003u, 0x435f6c67u, 0x446c6c75u, 0x61747369u, 0x0065636eu,
+	0x00030005u, 0x0000001fu, 0x00000000u, 0x00040047u, 0x0000000cu, 0x0000000bu, 0x0000002au, 0x00030047u,
+	0x0000001du, 0x00000002u, 0x00050048u, 0x0000001du, 0x00000000u, 0x0000000bu, 0x00000000u, 0x00050048u,
+	0x0000001du, 0x00000001u, 0x0000000bu, 0x00000001u, 0x00050048u, 0x0000001du, 0x00000002u, 0x0000000bu,
+	0x00000003u, 0x00050048u, 0x0000001du, 0x00000003u, 0x0000000bu, 0x00000004u, 0x00020013u, 0x00000002u,
+	0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u, 0x00000020u, 0x00040017u, 0x00000007u,
+	0x00000006u, 0x00000002u, 0x00040020u, 0x00000008u, 0x00000007u, 0x00000007u, 0x00040015u, 0x0000000au,
+	0x00000020u, 0x00000001u, 0x00040020u, 0x0000000bu, 0x00000001u, 0x0000000au, 0x0004003bu, 0x0000000bu,
+	0x0000000cu, 0x00000001u, 0x0004002bu, 0x0000000au, 0x0000000eu, 0x00000001u, 0x00020014u, 0x0000000fu,
+	0x0004002bu, 0x00000006u, 0x00000011u, 0x40400000u, 0x0004002bu, 0x00000006u, 0x00000012u, 0xbf800000u,
+	0x0004002bu, 0x0000000au, 0x00000015u, 0x00000002u, 0x00040017u, 0x00000019u, 0x00000006u, 0x00000004u,
+	0x00040015u, 0x0000001au, 0x00000020u, 0x00000000u, 0x0004002bu, 0x0000001au, 0x0000001bu, 0x00000001u,
+	0x0004001cu, 0x0000001cu, 0x00000006u, 0x0000001bu, 0x0006001eu, 0x0000001du, 0x00000019u, 0x00000006u,
+	0x0000001cu, 0x0000001cu, 0x00040020u, 0x0000001eu, 0x00000003u, 0x0000001du, 0x0004003bu, 0x0000001eu,
+	0x0000001fu, 0x00000003u, 0x0004002bu, 0x0000000au, 0x00000020u, 0x00000000u, 0x0004002bu, 0x00000006u,
+	0x00000022u, 0x00000000u, 0x0004002bu, 0x00000006u, 0x00000023u, 0x3f800000u, 0x00040020u, 0x00000027u,
+	0x00000003u, 0x00000019u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u,
+	0x00000005u, 0x0004003bu, 0x00000008u, 0x00000009u, 0x00000007u, 0x0004003du, 0x0000000au, 0x0000000du,
+	0x0000000cu, 0x000500aau, 0x0000000fu, 0x00000010u, 0x0000000du, 0x0000000eu, 0x000600a9u, 0x00000006u,
+	0x00000013u, 0x00000010u, 0x00000011u, 0x00000012u, 0x0004003du, 0x0000000au, 0x00000014u, 0x0000000cu,
+	0x000500aau, 0x0000000fu, 0x00000016u, 0x00000014u, 0x00000015u, 0x000600a9u, 0x00000006u, 0x00000017u,
+	0x00000016u, 0x00000011u, 0x00000012u, 0x00050050u, 0x00000007u, 0x00000018u, 0x00000013u, 0x00000017u,
+	0x0003003eu, 0x00000009u, 0x00000018u, 0x0004003du, 0x00000007u, 0x00000021u, 0x00000009u, 0x00050051u,
+	0x00000006u, 0x00000024u, 0x00000021u, 0x00000000u, 0x00050051u, 0x00000006u, 0x00000025u, 0x00000021u,
+	0x00000001u, 0x00070050u, 0x00000019u, 0x00000026u, 0x00000024u, 0x00000025u, 0x00000022u, 0x00000023u,
+	0x00050041u, 0x00000027u, 0x00000028u, 0x0000001fu, 0x00000020u, 0x0003003eu, 0x00000028u, 0x00000026u,
+	0x000100fdu, 0x00010038u,
+};
+
+constexpr std::array<uint32_t, 166> BaryCoordPixelSpirv {
+	0x07230203u, 0x00010600u, 0x0008000bu, 0x00000018u, 0x00000000u, 0x00020011u, 0x00000001u, 0x00020011u,
+	0x000014a4u, 0x000a000au, 0x5f565053u, 0x5f52484bu, 0x67617266u, 0x746e656du, 0x6168735fu, 0x5f726564u,
+	0x79726162u, 0x746e6563u, 0x00636972u, 0x0006000bu, 0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu,
+	0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u, 0x0007000fu, 0x00000004u, 0x00000004u, 0x6e69616du,
+	0x00000000u, 0x00000009u, 0x0000000cu, 0x00030010u, 0x00000004u, 0x00000007u, 0x00030003u, 0x00000002u,
+	0x000001c2u, 0x000a0004u, 0x455f4c47u, 0x665f5458u, 0x6d676172u, 0x5f746e65u, 0x64616873u, 0x625f7265u,
+	0x63797261u, 0x72746e65u, 0x00006369u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00040005u,
+	0x00000009u, 0x6f6c6f63u, 0x00000072u, 0x00060005u, 0x0000000cu, 0x425f6c67u, 0x43797261u, 0x64726f6fu,
+	0x00545845u, 0x00040047u, 0x00000009u, 0x0000001eu, 0x00000000u, 0x00040047u, 0x0000000cu, 0x0000000bu,
+	0x000014a6u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u,
+	0x00000020u, 0x00040017u, 0x00000007u, 0x00000006u, 0x00000004u, 0x00040020u, 0x00000008u, 0x00000003u,
+	0x00000007u, 0x0004003bu, 0x00000008u, 0x00000009u, 0x00000003u, 0x00040017u, 0x0000000au, 0x00000006u,
+	0x00000003u, 0x00040020u, 0x0000000bu, 0x00000001u, 0x0000000au, 0x0004003bu, 0x0000000bu, 0x0000000cu,
+	0x00000001u, 0x00040015u, 0x0000000du, 0x00000020u, 0x00000000u, 0x0004002bu, 0x0000000du, 0x0000000eu,
+	0x00000001u, 0x00040020u, 0x0000000fu, 0x00000001u, 0x00000006u, 0x0004002bu, 0x0000000du, 0x00000012u,
+	0x00000002u, 0x0004002bu, 0x00000006u, 0x00000015u, 0x00000000u, 0x0004002bu, 0x00000006u, 0x00000016u,
+	0x3f800000u, 0x00050036u, 0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u,
+	0x00050041u, 0x0000000fu, 0x00000010u, 0x0000000cu, 0x0000000eu, 0x0004003du, 0x00000006u, 0x00000011u,
+	0x00000010u, 0x00050041u, 0x0000000fu, 0x00000013u, 0x0000000cu, 0x00000012u, 0x0004003du, 0x00000006u,
+	0x00000014u, 0x00000013u, 0x00070050u, 0x00000007u, 0x00000017u, 0x00000011u, 0x00000014u, 0x00000015u,
+	0x00000016u, 0x0003003eu, 0x00000009u, 0x00000017u, 0x000100fdu, 0x00010038u,
+};
+
+struct LinkSpyState {
+	PFN_vkCreateGraphicsPipelines real_create       = nullptr;
+	std::atomic<uint32_t>         link_calls        = 0;
+	std::atomic<uint32_t>         link_without_flag = 0;
+};
+
+LinkSpyState g_link_spy;
+
+VKAPI_ATTR VkResult VKAPI_CALL SpyLinkCreateGraphicsPipelines(
+    VkDevice device, VkPipelineCache cache, uint32_t count, const VkGraphicsPipelineCreateInfo* infos,
+    const VkAllocationCallbacks* allocator, VkPipeline* pipelines) {
+	for (uint32_t i = 0; i < count; i++) {
+		for (auto* next = static_cast<const VkBaseInStructure*>(infos[i].pNext); next != nullptr; next = next->pNext) {
+			if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) {
+				g_link_spy.link_calls.fetch_add(1, std::memory_order_relaxed);
+				if ((infos[i].flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) == 0) {
+					g_link_spy.link_without_flag.fetch_add(1, std::memory_order_relaxed);
+				}
+				break;
+			}
+		}
+	}
+	return g_link_spy.real_create(device, cache, count, infos, allocator, pipelines);
+}
+
 constexpr std::array<uint32_t, 91> RectListVertexSpirv {
 	0x07230203u, 0x00010600u, 0x00070000u, 0x00000011u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0003000eu,
 	0x00000000u, 0x00000001u, 0x0006000fu, 0x00000000u, 0x00000001u, 0x6e69616du, 0x00000000u, 0x00000002u,
@@ -279,6 +366,8 @@ int DrawGplGeneratedModuleLifetime() {
 	uint32_t                                   family                 = 0;
 	bool                                       has_barycentric        = false;
 	bool                                       has_binaries           = false;
+	bool                                       has_cache_control      = false;
+	bool                                       has_push_descriptor    = false;
 	bool                                       lacking_device_features = false;
 	for (const auto candidate: KytyShimTests::SelectPhysicalDevicesForFixture(
 	         Checked(instance.enumeratePhysicalDevices(), "device enumeration"))) {
@@ -339,9 +428,11 @@ int DrawGplGeneratedModuleLifetime() {
 			lacking_device_features = true;
 			continue;
 		}
-		vk::PhysicalDeviceMeshShaderPropertiesEXT mesh_props;
-		vk::PhysicalDeviceProperties2             props;
-		props.pNext = &mesh_props;
+		vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT gpl_props;
+		vk::PhysicalDeviceMeshShaderPropertiesEXT              mesh_props;
+		vk::PhysicalDeviceProperties2                          props;
+		mesh_props.pNext = &gpl_props;
+		props.pNext      = &mesh_props;
 		candidate.getProperties2(&props);
 		if (mesh_props.maxMeshWorkGroupInvocations < 32u ||
 		    mesh_props.maxMeshWorkGroupSize[0] < 32u || mesh_props.maxMeshOutputVertices < 3u ||
@@ -357,6 +448,8 @@ int DrawGplGeneratedModuleLifetime() {
 		family              = static_cast<uint32_t>(graphics - families.begin());
 		has_barycentric     = candidate_bary && bary_features.fragmentShaderBarycentric;
 		has_binaries        = candidate_binaries && binary_features.pipelineBinaries && maintenance5.maintenance5;
+		has_cache_control   = v13_features.pipelineCreationCacheControl == VK_TRUE;
+		has_push_descriptor = has_ext(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
 		if (!software) break;
 	}
 	if (!physical) {
@@ -384,6 +477,9 @@ int DrawGplGeneratedModuleLifetime() {
 		enabled_extensions.push_back(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
 		enabled_extensions.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
 	}
+	if (has_push_descriptor) {
+		enabled_extensions.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+	}
 	const float               priority = 1.0f;
 	vk::DeviceQueueCreateInfo queue_info;
 	queue_info.queueFamilyIndex = family;
@@ -409,8 +505,9 @@ int DrawGplGeneratedModuleLifetime() {
 	v12_features.bufferDeviceAddress         = VK_TRUE;
 	v12_features.uniformBufferStandardLayout = VK_TRUE;
 	vk::PhysicalDeviceVulkan13Features v13_features;
-	v13_features.dynamicRendering = VK_TRUE;
-	v13_features.pNext            = &v12_features;
+	v13_features.dynamicRendering             = VK_TRUE;
+	v13_features.pipelineCreationCacheControl = has_cache_control ? VK_TRUE : VK_FALSE;
+	v13_features.pNext                        = &v12_features;
 	v12_features.pNext            = &mesh_features;
 	mesh_features.pNext           = &gpl_features;
 	gpl_features.pNext            = &depth_clip_control;
@@ -1050,6 +1147,123 @@ int DrawGplGeneratedModuleLifetime() {
 		fs::remove_all(directory);
 		std::printf("%s: the ready path awaited %u stage libraries restored in the background (%lld ms)\n", Name,
 		            g_gate.held, static_cast<long long>(waited.count()));
+	}
+
+	if (has_cache_control) {
+		const bool saved_lookup                = graphics.pipeline_cache_lookup_enabled;
+		graphics.pipeline_cache_lookup_enabled = true;
+		Config::Initialize();
+		const auto make_cache = [&] {
+			graphics.pipeline_library_enabled = false;
+			auto owner                        = std::make_unique<PipelineCache>(graphics, nullptr);
+			graphics.pipeline_library_enabled = true;
+			return owner;
+		};
+		const auto destroy_pipeline = [&](PipelineCache::Pipeline& pipeline) {
+			if (pipeline.pipeline) device.destroyPipeline(pipeline.pipeline);
+			if (pipeline.pipeline_layout) device.destroyPipelineLayout(pipeline.pipeline_layout);
+			if (pipeline.descriptor_set_layout) device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout);
+			if (pipeline.fragment_set_layout) device.destroyDescriptorSetLayout(pipeline.fragment_set_layout);
+			pipeline = {};
+		};
+		const auto tri_vs_mod = make_module(TriangleVertexSpirv, ShaderType::Vertex, 0x7665727400000301ull);
+		auto       fast_key   = mesh_key;
+		fast_key.stage_ids                   = {601u, 0u, 0u, 602u};
+		fast_key.static_params.topology      = vk::PrimitiveTopology::eTriangleList;
+		const PipelineLibraries::Stages fast_stages {&tri_vs_mod, nullptr, nullptr, &solid_ps_mod};
+
+		const auto probe_link_requires_compile = [&](const GraphicsPipelineKey& key,
+		                                             const PipelineLibraries::Stages& stages) {
+			PipelineCache::Pipeline probe_layout {};
+			CreateGraphicsPipelineLayout(graphics, probe_layout, key, stages);
+			const bool native = probe_layout.native_bindings;
+			const auto vi = CreateGraphicsPipelineLibrary(graphics, probe_layout.pipeline_layout, native, key, stages,
+			                                              PipelineLibraryPart::VertexInput, nullptr, {});
+			const auto pr = CreateGraphicsPipelineLibrary(graphics, probe_layout.pipeline_layout, native, key, stages,
+			                                              PipelineLibraryPart::PreRasterization, nullptr, {});
+			const auto fs = CreateGraphicsPipelineLibrary(graphics, probe_layout.pipeline_layout, native, key, stages,
+			                                              PipelineLibraryPart::FragmentShader, nullptr, {});
+			const auto fo = CreateGraphicsPipelineLibrary(graphics, probe_layout.pipeline_layout, native, key, stages,
+			                                              PipelineLibraryPart::FragmentOutput, nullptr, {});
+			Require(vi.pipeline && pr.pipeline && fs.pipeline && fo.pipeline,
+			        "failed to create fail-fast probe libraries");
+			const std::array<vk::Pipeline, 4> probe_libs {vi.pipeline, fo.pipeline, fs.pipeline, pr.pipeline};
+			const auto fast_probe = LinkGraphicsPipeline(
+			    graphics, probe_layout.pipeline_layout, key, probe_libs,
+			    vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
+			const bool requires_compile = !fast_probe;
+			if (fast_probe) MemoryTelemetry::Destroy(device, fast_probe);
+			for (const auto& lib: {vi, pr, fs, fo}) {
+				MemoryTelemetry::Destroy(device, lib.pipeline);
+				for (const auto mod: lib.owned_modules) device.destroyShaderModule(mod, nullptr);
+			}
+			destroy_pipeline(probe_layout);
+			return requires_compile;
+		};
+
+		const bool solid_requires_compile = probe_link_requires_compile(fast_key, fast_stages);
+
+		g_link_spy.real_create       = dispatch.vkCreateGraphicsPipelines;
+		g_link_spy.link_calls        = 0;
+		g_link_spy.link_without_flag = 0;
+		dispatch.vkCreateGraphicsPipelines = SpyLinkCreateGraphicsPipelines;
+
+		auto fast_cache     = make_cache();
+		auto fast_libraries = std::make_unique<PipelineLibraries>(*fast_cache);
+		for (const auto mode: {PipelineLibraries::LinkMode::Build, PipelineLibraries::LinkMode::Ready}) {
+			PipelineCache::Pipeline linked {};
+			CreateGraphicsPipelineLayout(graphics, linked, fast_key, fast_stages);
+			const bool solid_ok = fast_libraries->Link(linked, fast_key, fast_stages, mode);
+			if (solid_requires_compile) {
+				Require(!solid_ok && !linked.pipeline,
+				        "non-fast-linkable solid pipeline compiled synchronously instead of failing fast");
+			} else {
+				Require(solid_ok && linked.pipeline,
+				        "fast-linkable solid pipeline failed with cache control enabled");
+			}
+			destroy_pipeline(linked);
+		}
+		Require(g_link_spy.link_calls.load() >= 2u, "link spy did not observe solid pipeline links");
+		Require(g_link_spy.link_without_flag.load() == 0u,
+		        "PipelineLibraries::Link omitted VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT");
+
+		bool bary_requires_compile = false;
+		if (has_barycentric) {
+			const auto bary_ps_mod = make_module(BaryCoordPixelSpirv, ShaderType::Pixel, 0x7069786500000303ull);
+			auto       bary_key    = fast_key;
+			bary_key.stage_ids     = {601u, 0u, 0u, 603u};
+			const PipelineLibraries::Stages bary_stages {&tri_vs_mod, nullptr, nullptr, &bary_ps_mod};
+			dispatch.vkCreateGraphicsPipelines = g_link_spy.real_create;
+			bary_requires_compile              = probe_link_requires_compile(bary_key, bary_stages);
+			dispatch.vkCreateGraphicsPipelines = SpyLinkCreateGraphicsPipelines;
+
+			g_link_spy.link_calls        = 0;
+			g_link_spy.link_without_flag = 0;
+			for (const auto mode: {PipelineLibraries::LinkMode::Build, PipelineLibraries::LinkMode::Ready}) {
+				PipelineCache::Pipeline linked {};
+				CreateGraphicsPipelineLayout(graphics, linked, bary_key, bary_stages);
+				const bool ok = fast_libraries->Link(linked, bary_key, bary_stages, mode);
+				if (bary_requires_compile) {
+					Require(!ok && !linked.pipeline,
+					        "non-fast-linkable barycentric pipeline compiled synchronously instead of failing fast");
+				} else {
+					Require(ok && linked.pipeline, "fast-linkable barycentric pipeline failed to link");
+				}
+				destroy_pipeline(linked);
+			}
+			Require(g_link_spy.link_calls.load() >= 2u, "link spy did not observe barycentric pipeline links");
+			Require(g_link_spy.link_without_flag.load() == 0u,
+			        "barycentric PipelineLibraries::Link omitted VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT");
+			device.destroyShaderModule(bary_ps_mod.module);
+		}
+		dispatch.vkCreateGraphicsPipelines = g_link_spy.real_create;
+		fast_libraries.reset();
+		fast_cache.reset();
+		device.destroyShaderModule(tri_vs_mod.module);
+		Config::Shutdown();
+		graphics.pipeline_cache_lookup_enabled = saved_lookup;
+		std::printf("%s: fail-fast link verified (solid_requires_compile=%s barycentric_requires_compile=%s)\n", Name,
+		            solid_requires_compile ? "yes" : "no", bary_requires_compile ? "yes" : "no");
 	}
 
 	device.destroyShaderModule(solid_ps_mod.module);
