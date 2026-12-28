@@ -407,7 +407,10 @@ def release_document(document, repository, revision, directories, submodule_link
         else:
             name = location.as_posix()
             route = "tree" if name in directories else "blob"
-            absolute = urlunsplit(("https", "github.com", f"/{repository}/{route}/{revision}/{quote(name)}", url.query, url.fragment))
+            path = f"/{repository}/{route}/{revision}"
+            if name != ".":
+                path += f"/{quote(name)}"
+            absolute = urlunsplit(("https", "github.com", path, url.query, url.fragment))
         parts.extend((text[cursor:start], f"<{absolute}>" if angle else absolute))
         cursor = end
     parts.append(text[cursor:])
@@ -438,6 +441,20 @@ def collect_docs(source, output, revision=None):
     documents = sorted(document for document in source.rglob("*.md") if document.is_file())
     if not documents:
         raise RuntimeError(f"No Markdown documents found in {source}")
+    if revision is not None:
+        for document in sorted(set(documents)):
+            relative = document.relative_to(ROOT).as_posix()
+            try:
+                subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{revision}:{relative}"],
+                               check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except subprocess.CalledProcessError as error:
+                raise ValueError(f"Documentation input is not present at requested revision: {relative}") from error
+            result = subprocess.run(["git", "-C", str(ROOT), "diff", "--quiet", revision, "--", relative],
+                                    check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if result.returncode == 1:
+                raise ValueError(f"Documentation input differs from requested revision: {relative}")
+            if result.returncode != 0:
+                raise ValueError(f"Cannot compare documentation input with requested revision: {relative}")
     names = {file.name.casefold() for file in output.iterdir()} if output.exists() else set()
     for document in documents:
         if document.name.casefold() in names:

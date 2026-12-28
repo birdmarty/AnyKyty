@@ -1,14 +1,19 @@
 import re
 import unittest
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 REPOSITORY = Path(__file__).resolve().parents[2]
-WORKFLOWS = (".github/workflows/release.yml", ".github/workflows/emscripten-libraries.yml")
+PORTABILITY = ".github/workflows/emscripten-libraries.yml"
+WORKFLOWS = (".github/workflows/release.yml", PORTABILITY)
 CLONE = re.compile(r"git clone --depth 1 --branch (\S+) https://github.com/emscripten-core/emsdk\.git")
 INSTALL = re.compile(r'"\$RUNNER_TEMP/emsdk/emsdk" (?:install|activate) (\S+)')
 
 
 class EmsdkPinTests(unittest.TestCase):
+    def workflows(self):
+        return [name for name in WORKFLOWS if (REPOSITORY / name).is_file()]
+
     def workflow(self, name):
         return (REPOSITORY / name).read_text(encoding="utf-8")
 
@@ -18,21 +23,65 @@ class EmsdkPinTests(unittest.TestCase):
         return match.group(1)
 
     def test_every_emsdk_clone_is_a_release_tag(self):
-        for name in WORKFLOWS:
+        for name in self.workflows():
             with self.subTest(workflow=name):
                 self.assertEqual(len(CLONE.findall(self.workflow(name))), 1)
 
     def test_each_job_installs_and_activates_the_version_it_clones(self):
-        for name in WORKFLOWS:
+        for name in self.workflows():
             text = self.workflow(name)
             clone = self.clone_version(text)
             versions = INSTALL.findall(text)
             with self.subTest(workflow=name):
                 self.assertEqual(versions, [clone, clone])
 
+    @unittest.skipUnless((REPOSITORY / PORTABILITY).is_file(), "emscripten-libraries workflow is not present on this branch")
     def test_the_release_and_the_portability_job_use_the_same_version(self):
         clones = {name: self.clone_version(self.workflow(name)) for name in WORKFLOWS}
         self.assertEqual(len(set(clones.values())), 1, clones)
+
+
+@unittest.skipUnless((REPOSITORY / PORTABILITY).is_file(), "emscripten-libraries workflow is not present on this branch")
+class PortabilityPathTests(unittest.TestCase):
+    def setUp(self):
+        workflow = (REPOSITORY / PORTABILITY).read_text(encoding="utf-8")
+        self.pull_request, self.push = workflow.split("\n  push:\n", 1)
+        self.patterns = re.findall(r"^      - (\S+)$", self.pull_request, re.M)
+
+    def matches(self, path):
+        included = False
+        for entry in self.patterns:
+            pattern = entry.strip("'\"")
+            if fnmatchcase(path, pattern.removeprefix("!")):
+                included = not pattern.startswith("!")
+        return included
+
+    def test_push_reuses_pull_request_paths(self):
+        anchor = re.search(r"pull_request:\s+paths: &(\w+)", self.pull_request)
+        self.assertIsNotNone(anchor)
+        self.assertIn(f"    paths: *{anchor[1]}\n", self.push)
+
+    def test_portability_paths_cover_cmake_sources(self):
+        cmake = REPOSITORY / "core/libs/tests/emscripten/CMakeLists.txt"
+        text = cmake.read_text(encoding="utf-8").replace("${libs}", "../..")
+        sources = re.findall(r'[^()\s"]+\.cpp\b', text)
+        self.assertTrue(sources)
+        for source in sources:
+            path = (cmake.parent / source).resolve().relative_to(REPOSITORY).as_posix()
+            self.assertTrue(self.matches(path), path)
+
+    def test_portability_paths_cover_shared_inputs(self):
+        for path in (PORTABILITY, "core/libs/SceTypes.hpp", "core/libs/prx/libSceJxr/Factory.hpp",
+                     "core/libs/CMakeLists.txt", "core/libs/tests/emscripten/CMakeLists.txt"):
+            self.assertTrue(self.matches(path), path)
+
+    def test_portability_paths_skip_unrelated_sources(self):
+        for path in ("core/libs/prx/libSceJxr/Export.cpp", "core/libs/tests/GuestJxrBitIo.cpp"):
+            self.assertFalse(self.matches(path), path)
+
+    def test_portability_paths_run_for_mixed_changes(self):
+        changes = ("core/libs/prx/libSceJxr/Export.cpp", "core/libs/SceTypes.hpp")
+        self.assertTrue(any(self.matches(path) for path in changes))
 
 
 if __name__ == "__main__":

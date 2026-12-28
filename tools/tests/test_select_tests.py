@@ -51,6 +51,18 @@ def excessively_nested_json(test):
 
 
 class SharedTargetTests(unittest.TestCase):
+    def test_directory_argument_selects_descendants_without_matching_sibling_prefixes(self):
+        graph = {"closures": {"shared": [], "other": ["data/maps/known.txt"]}, "tests": {
+            name: {"target": "shared", "arguments": [f"data/{name}"],
+                   "registered": [], "sets": [], "requires": [], "depends": []}
+            for name in ("map", "maps")}}
+        for path in ("data/maps/known.txt", "data/maps/nested/new.txt"):
+            with self.subTest(path=path):
+                reasons = {}
+                self.assertEqual(select_tests.select(graph, [path], reasons), ({"maps"}, []))
+                self.assertEqual(reasons, {"maps": ["directory argument: data/maps/"]})
+        self.assertEqual(select_tests.select(graph, ["data/maps-old/nested/file.txt"]), (set(), []))
+
     def test_shared_target_keeps_argument_and_registration_matches_per_test(self):
         graph = {"closures": {"shared": ["src/engine.cpp"]}, "tests": {
             name: {"target": "shared", "arguments": [f"data/{name}.txt"],
@@ -73,7 +85,7 @@ class SharedTargetTests(unittest.TestCase):
                     self.assertIn(reason, entries)
 
 
-@unittest.skipUnless(shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")), "needs ninja and a C compiler")
+@unittest.skipUnless(shutil.which("cmake") and shutil.which("ctest") and shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")), "needs cmake, ctest, ninja, and a C compiler")
 class SelectFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -144,8 +156,8 @@ class SelectTests(SelectFixture):
                 self.assertIsNone(selected)
                 self.assertIn(changed, output)
 
-@unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")),
-                     "needs CMake, Ninja and a C compiler")
+@unittest.skipUnless(shutil.which("cmake") and shutil.which("ctest") and shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")),
+                     "needs CMake, CTest, Ninja and a C compiler")
 class NestedBuildTests(unittest.TestCase):
     def assert_header_selected(self, directory, source, build):
         graph = directory / "graph.json"
@@ -570,7 +582,7 @@ class SelectArgumentTests(SelectFixture):
 
 
 
-@unittest.skipUnless(shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")), "needs ninja and a C compiler")
+@unittest.skipUnless(shutil.which("cmake") and shutil.which("ctest") and shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")), "needs cmake, ctest, ninja, and a C compiler")
 class FixtureBuildTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -650,7 +662,7 @@ class FixtureBuildTests(unittest.TestCase):
             self.assertIn(name, output)
 
 
-@unittest.skipUnless(shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")), "needs ninja and a C compiler")
+@unittest.skipUnless(shutil.which("cmake") and shutil.which("ctest") and shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")), "needs cmake, ctest, ninja, and a C compiler")
 class NonAsciiDirectoryTests(unittest.TestCase):
     def test_header_under_a_non_ascii_directory_is_an_input_of_its_tests(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1158,7 +1170,7 @@ class CaseInsensitivePathTests(unittest.TestCase):
                              build.key(os.path.join("tests", "MemoryPoolTest.exe")))
 
 
-@unittest.skipUnless(shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")), "needs ninja and a C compiler")
+@unittest.skipUnless(shutil.which("cmake") and shutil.which("ctest") and shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")), "needs cmake, ctest, ninja, and a C compiler")
 class LinkedDirectoryTests(unittest.TestCase):
     def test_header_the_compiler_reports_under_the_resolved_root_is_an_input_of_its_tests(self):
         with tempfile.TemporaryDirectory() as directory:

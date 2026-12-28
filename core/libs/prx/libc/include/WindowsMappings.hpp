@@ -53,6 +53,10 @@ public:
         return queries.load(std::memory_order_relaxed);
     }
 
+    static std::uint64_t KnownZeroLocks() {
+        return knownZeroLocks.load(std::memory_order_relaxed);
+    }
+
     bool ResidentRunHasNoAccess(std::uintptr_t address) {
         const SiteLock lock(mutex, MappingLockCaller::Other);
         const auto next = residentRuns.upper_bound(address);
@@ -1068,6 +1072,7 @@ public:
     void KnownZero(std::uintptr_t address, std::size_t bytes, void (*zero)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context) {
         if (bytes == 0 || bytes > UINTPTR_MAX - address) return;
         const auto end = address + bytes;
+        if (zeroFilterAnswers() && !mayHoldZero(address, end)) return;
         std::uintptr_t reportStart = 0;
         std::uintptr_t reportEnd = 0;
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> found;
@@ -1094,6 +1099,9 @@ public:
             const auto chunk = cursor & ~(chunkBytes - 1);
             const auto chunkEnd = std::min(end, chunk + chunkBytes);
             std::unique_lock lock(mutex);
+#ifdef APS5_COUNT_MAPPING_QUERIES
+            knownZeroLocks.fetch_add(1, std::memory_order_relaxed);
+#endif
             if (zeroPages.empty()) break;
             if (zeroPages.find(chunk) == zeroPages.end()) {
                 cursor = chunkEnd;
@@ -3641,6 +3649,7 @@ private:
     bool watchResident = false;
 #ifdef APS5_COUNT_MAPPING_QUERIES
     static inline std::atomic<std::uint64_t> queries{0};
+    static inline std::atomic<std::uint64_t> knownZeroLocks{0};
 #endif
     class SiteMutex {
     public:
