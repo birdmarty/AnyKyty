@@ -264,10 +264,15 @@ void OcclusionQueries::OnUnmap(uint64_t address, uint64_t size) {
 	}
 }
 
-void OcclusionQueries::Dump(CommandScheduler& scheduler, uint64_t address) {
+void OcclusionQueries::Dump(CommandScheduler& scheduler, uint64_t address,
+                            std::optional<bool> gpu_dirty) {
 	EXIT_IF(m_pool == nullptr);
-	if (GuestRange {address, OcclusionCounters::DumpSize}.Valid() &&
-	    m_context.GetBufferCache().HasGpuDirtyBytes(address, OcclusionCounters::DumpSize)) {
+	const bool dirty =
+	    gpu_dirty.has_value()
+	        ? *gpu_dirty
+	        : (GuestRange {address, OcclusionCounters::DumpSize}.Valid() &&
+	           m_context.GetBufferCache().HasGpuDirtyBytes(address, OcclusionCounters::DumpSize));
+	if (dirty) {
 		m_context.PrepareGpuWrite(reinterpret_cast<const void*>(address), OcclusionCounters::DumpSize);
 	}
 	auto&      buffer   = scheduler.Current();
@@ -277,21 +282,30 @@ void OcclusionQueries::Dump(CommandScheduler& scheduler, uint64_t address) {
 	}
 	const auto tick           = scheduler.CurrentTick();
 	uint64_t   seq            = 0;
+	const auto expected_pseq  = scheduler.NextPrioritySequence();
 	bool       high_watermark = false;
+	bool       start_query    = false;
+	uint32_t   begin_slot     = 0;
 	{
+		m_dump_locks.fetch_add(1u, std::memory_order_relaxed);
 		std::lock_guard lock(m_mutex);
 		seq = ++m_dump_seq;
 		m_pending.push_back({.dump         = m_segments.OnDump(address),
 		                     .tick         = tick,
 		                     .frame        = m_frame,
 		                     .seq          = seq,
-		                     .priority_seq = 0});
+		                     .priority_seq = expected_pseq});
 		NotePendingPages(address, seq);
 		high_watermark = m_segments.UsedSlots() >= PoolCapacity / 2u;
+		if (!high_watermark && m_segments.Counting() && buffer.IsRendering()) {
+			EXIT_IF(m_query_active || !m_rendering);
+			start_query = m_segments.AllocateSlot(begin_slot);
+		}
 	}
 	const auto pseq = scheduler.DeferPriorityOperation([this, seq] { PublishUpTo(seq); }, address,
 	                                                   OcclusionCounters::DumpSize);
-	if (pseq != 0) {
+	if (pseq != expected_pseq) {
+		m_dump_locks.fetch_add(1u, std::memory_order_relaxed);
 		std::lock_guard lock(m_mutex);
 		for (auto it = m_pending.rbegin(); it != m_pending.rend(); ++it) {
 			if (it->seq == seq) {
@@ -302,10 +316,14 @@ void OcclusionQueries::Dump(CommandScheduler& scheduler, uint64_t address) {
 	}
 	if (high_watermark) {
 		PublishCompleted(false);
-	}
-	if (m_segments.Counting() && buffer.IsRendering()) {
-		EXIT_IF(!m_rendering);
-		BeginQuery(recorder);
+		if (m_segments.Counting() && buffer.IsRendering()) {
+			EXIT_IF(!m_rendering);
+			BeginQuery(recorder);
+		}
+	} else if (start_query) {
+		m_active_slot = begin_slot;
+		recorder.beginQuery(m_pool, m_active_slot, m_control);
+		m_query_active = true;
 	}
 }
 
