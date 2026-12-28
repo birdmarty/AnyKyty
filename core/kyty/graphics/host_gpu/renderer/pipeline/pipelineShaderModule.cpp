@@ -151,6 +151,7 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	        .shader_resource_min_lod = graphics.shader_resource_min_lod_enabled,
 	        .mesh_lds_padding = graphics.fn_get_shader_info != nullptr,
 	        .maximal_reconvergence = graphics.maximal_reconvergence_enabled,
+	        .maximal_reconvergence_with_ray_query = graphics.maximal_reconvergence_with_ray_query_enabled,
 	        .subgroup_extended_types = graphics.subgroup_extended_types_enabled,
 	        .select_guarded_loads    = SelectGuardedLoadsEnabled()};
 }

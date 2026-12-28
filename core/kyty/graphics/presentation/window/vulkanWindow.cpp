@@ -730,6 +730,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	graphics.subgroup_supported_operations = properties11.subgroupSupportedOperations;
 	graphics.physical_device_properties = properties2.properties;
 	graphics.driver_id                  = driver_properties.driverID;
+	graphics.maximal_reconvergence_with_ray_query_enabled = graphics.driver_id != vk::DriverId::eAmdProprietary;
 	graphics.shader_float16_rte_enabled =
 	    graphics.shader_float16_enabled &&
 	    float_controls.shaderRoundingModeRTEFloat16 == VK_TRUE &&

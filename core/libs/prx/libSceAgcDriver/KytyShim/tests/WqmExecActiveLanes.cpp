@@ -422,6 +422,53 @@ void CheckEmitProgramPixelCapabilities() {
 	Check(has_max_reconverge, "pixel EmitProgram WqmU64 missing ExecutionModeMaximallyReconvergesKHR");
 }
 
+void CheckRayQueryMaximalReconvergence() {
+	IR::Program program;
+	program.stage                      = Libs::Graphics::ShaderType::Compute;
+	program.shader_hash                = 0x2000;
+	program.wave_size                  = 64;
+	program.info.ray_query             = true;
+	program.info.subgroup_ballot       = true;
+	program.srt_plan_complete          = true;
+	program.resource_tracking_complete = true;
+	program.shader_info_complete       = true;
+	program.block_storage.push_back(std::make_unique<IR::Block>());
+	auto* block = program.block_storage.back().get();
+	block->id   = 0;
+	program.blocks.push_back(block);
+	block->terminator.kind = Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Return;
+
+	Libs::Graphics::ShaderComputeInputInfo compute {};
+	compute.threads_num[0]     = 64;
+	compute.threads_num[1]     = 1;
+	compute.threads_num[2]     = 1;
+	compute.host_subgroup_size = 64;
+
+	for (const bool allow_with_ray_query: {false, true}) {
+		Spirv::Profile profile {};
+		profile.ray_query                            = true;
+		profile.maximal_reconvergence                = true;
+		profile.maximal_reconvergence_with_ray_query = allow_with_ray_query;
+		const auto words = Spirv::EmitProgram(program, {.compute = &compute}, 0, profile);
+		ValidateModule(words, allow_with_ray_query ? "EmitProgram RayQuery with reconvergence enabled"
+		                                           : "EmitProgram RayQuery with reconvergence omitted");
+		bool has_rq_cap       = false;
+		bool has_max_reconverge = false;
+		for (size_t at = 5; at < words.size(); at += words[at] >> 16u) {
+			const auto op = static_cast<spv::Op>(words[at] & 0xffffu);
+			if (op == spv::OpCapability && words[at + 1] == spv::CapabilityRayQueryKHR) {
+				has_rq_cap = true;
+			} else if (op == spv::OpExecutionMode && words[at + 2] == spv::ExecutionModeMaximallyReconvergesKHR) {
+				has_max_reconverge = true;
+			}
+		}
+		Check(has_rq_cap, "compute EmitProgram ray_query missing CapabilityRayQueryKHR");
+		Check(has_max_reconverge == allow_with_ray_query,
+		      allow_with_ray_query ? "RayQuery shader missing ExecutionModeMaximallyReconvergesKHR when allowed"
+		                           : "RayQuery shader must omit ExecutionModeMaximallyReconvergesKHR when disabled");
+	}
+}
+
 }
 
 int main() {
@@ -438,6 +485,7 @@ int main() {
 		CheckComputeUnchanged(wave_size);
 	}
 	CheckEmitProgramPixelCapabilities();
+	CheckRayQueryMaximalReconvergence();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%s: %d failure(s)\n", Name, g_failures);
 		return 1;
