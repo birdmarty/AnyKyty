@@ -209,12 +209,36 @@ uint32_t BufferByteAddress(ValueEmitContext& ctx, const IR::Inst& inst, const IR
 	if ((packed & (1u << 20u)) != 0u) {
 		index = Binary(state, spv::OpIAdd, TypeU32(state), index, BufferLane(state));
 	}
-	const bool swizzle = stride != 0u && (packed & (1u << 14u)) != 0u;
-	const auto address = CalculateBufferAddress(state, index, voffset, soffset, immediate,
-	                                            BufferStrideValue(state, mem, packed),
-	                                            swizzle ? ConstantBool(state, true) : 0u,
-	                                            ConstantU32(state, (packed >> 16u) & 3u))
-	                         .byte;
+	const bool swizzle     = stride != 0u && (packed & (1u << 14u)) != 0u;
+	const auto live_stride = BufferStrideValue(state, mem, packed);
+	const auto address     = CalculateBufferAddress(state, index, voffset, soffset, immediate,
+	                                                live_stride,
+	                                                swizzle ? ConstantBool(state, true) : 0u,
+	                                                ConstantU32(state, (packed >> 16u) & 3u))
+	                             .byte;
+	if (state.program.table_mode && !swizzle && mem.resource < state.table_index_checks.size() &&
+	    state.table_index_checks[mem.resource] != 0u) {
+		if (index == ConstantU32(state, 0)) {
+			return address;
+		}
+		constexpr auto end   = IR::BufferResource::MaxIndexCheckedSize;
+		auto&          limit = state.table_max_checked_index[mem.resource];
+		if (limit == 0u) {
+			limit = state.builder.InFunctionPrologue([&] {
+				const auto u32     = TypeU32(state);
+				const auto boolean = TypeBool(state);
+				const auto table_stride = state.table_strides[mem.resource];
+				const auto active  = AndCondition(
+				    state, state.table_index_checks[mem.resource],
+				    Binary(state, spv::OpINotEqual, boolean, table_stride, ConstantU32(state, 0u)));
+				const auto max_index = Binary(state, spv::OpUDiv, u32, ConstantU32(state, end - 1u),
+				                              EmitUMax32(state, table_stride, ConstantU32(state, 1u)));
+				return Select(state, u32, active, max_index, ConstantU32(state, UINT32_MAX));
+			});
+		}
+		const auto valid = Binary(state, spv::OpULessThanEqual, TypeBool(state), index, limit);
+		return Select(state, TypeU32(state), valid, address, ConstantU32(state, end));
+	}
 	if ((packed & IR::BufferResource::IndexCheckBit) == 0u || stride == 0u ||
 	    IR::HasRuntimeStride(packed) || index == ConstantU32(state, 0)) {
 		return address;
@@ -881,6 +905,76 @@ uint32_t LiveBufferIndexInBounds(ValueEmitContext& ctx, const IR::Inst& inst, co
 	return offset_ok(offset->second);
 }
 
+uint32_t TableBufferIndexInBounds(ValueEmitContext& ctx, const IR::MemoryInfo& mem,
+                                  uint32_t element_bits, uint32_t payload, uint32_t access_bytes,
+                                  uint32_t index_arg, uint32_t voffset_arg) {
+	auto&      state          = ctx.state;
+	const auto& buffer        = state.program.info.buffers[mem.resource];
+	auto&      bounds         = state.table_bounds[mem.resource];
+	const auto structured     = state.table_structured_bounds[mem.resource];
+	const auto stride         = state.table_strides[mem.resource];
+	const bool static_add_tid = (buffer.packed_stride & (1u << 20u)) != 0u;
+	const auto width_key      = element_bits == 64u ? 8u : 4u;
+	const auto u32            = TypeU32(state);
+	const auto boolean        = TypeBool(state);
+	auto [record, fresh] = bounds.records.try_emplace({width_key, static_add_tid ? state.lane_half : 0u});
+	if (fresh) {
+		record->second = state.builder.InFunctionPrologue([&] {
+			const auto u64    = TypeU64(state);
+			const auto dwords = width_key == 8u
+			    ? Binary(state, spv::OpBitwiseAnd, u32, state.table_lengths[mem.resource], ConstantU32(state, ~1u))
+			    : state.table_lengths[mem.resource];
+			const auto bytes = Binary(state, spv::OpShiftLeftLogical, u64,
+			                          Unary(state, spv::OpUConvert, u64, dwords), ConstantU32(state, 2u));
+			auto available   = Binary(state, spv::OpINotEqual, boolean, dwords, ConstantU32(state, 0u));
+			auto last64      = Binary(state, spv::OpUDiv, u64,
+			                          Binary(state, spv::OpISub, u64, bytes, ConstantU64(state, 1u)),
+			                          Unary(state, spv::OpUConvert, u64,
+			                                EmitUMax32(state, stride, ConstantU32(state, 1u))));
+			if (static_add_tid) {
+				const auto lane = Unary(state, spv::OpUConvert, u64, BufferLane(state));
+				available = AndCondition(state, available,
+				                         Binary(state, spv::OpUGreaterThanEqual, boolean, last64, lane));
+				last64 = Binary(state, spv::OpISub, u64, last64, lane);
+			}
+			const auto fits_u32 = Binary(state, spv::OpULessThanEqual, boolean, last64, ConstantU64(state, UINT32_MAX));
+			const auto last     = Select(state, u32, fits_u32, Unary(state, spv::OpUConvert, u32, last64),
+			                             ConstantU32(state, UINT32_MAX));
+			const auto limit = Select(state, u32, structured, last, ConstantU32(state, UINT32_MAX));
+			return EmitterState::TableBounds::Records {limit, available};
+		});
+	}
+	const uint64_t extent = uint64_t {mem.offset} + std::max(access_bytes, 1u);
+	auto [offset, missing] = bounds.offsets.try_emplace({record->second.available, extent});
+	if (missing) {
+		offset->second = state.builder.InFunctionPrologue([&] {
+			const auto not_structured = Unary(state, spv::OpLogicalNot, boolean, structured);
+			if (extent > IR::BufferStrideMask) {
+				return EmitterState::TableBounds::Offset {ConstantU32(state, UINT32_MAX), not_structured};
+			}
+			const auto required = static_cast<uint32_t>(extent);
+			const auto fits = AndCondition(state, record->second.available,
+			                               Binary(state, spv::OpUGreaterThanEqual, boolean, stride,
+			                                      ConstantU32(state, required)));
+			const auto allowed = Binary(state, spv::OpLogicalOr, boolean, not_structured, fits);
+			const auto max_offset = Select(state, u32, structured,
+			                               Binary(state, spv::OpISub, u32, stride, ConstantU32(state, required)),
+			                               ConstantU32(state, UINT32_MAX));
+			return EmitterState::TableBounds::Offset {max_offset, allowed};
+		});
+	}
+	auto check = offset->second.allowed;
+	if (index_arg != ConstantU32(state, 0)) {
+		check = AndCondition(state, check,
+		                     Binary(state, spv::OpULessThanEqual, boolean, index_arg, record->second.last));
+	}
+	if (voffset_arg != ConstantU32(state, 0)) {
+		check = AndCondition(state, check,
+		                     Binary(state, spv::OpULessThanEqual, boolean, voffset_arg, offset->second.max));
+	}
+	return payload != 0u ? AndCondition(state, payload, check) : check;
+}
+
 uint32_t BufferIndexInBounds(ValueEmitContext& ctx, const IR::Inst& inst,
                              const IR::MemoryInfo& mem, const MemoryResourceAccess& resource,
                              uint32_t payload_in_bounds, BufferAccessSize size = {},
@@ -926,11 +1020,20 @@ uint32_t BufferIndexInBounds(ValueEmitContext& ctx, const IR::Inst& inst,
 	const bool indexed = buffer.source < sources.size() &&
 	    sources[buffer.source].indirect_descriptor &&
 	    sources[buffer.source].indirect_descriptor->indexed;
-	const auto live_bounds = !indexed && binding < state.memory_bounds.size()
-	    ? state.memory_bounds[binding].structured : 0u;
+	const auto live_bounds =
+	    !indexed && state.program.table_mode && mem.resource < state.table_structured_bounds.size() &&
+	            state.table_structured_bounds[mem.resource] != 0u
+	        ? state.table_structured_bounds[mem.resource]
+	        : (!indexed && binding < state.memory_bounds.size() ? state.memory_bounds[binding].structured : 0u);
 	if (live_bounds != 0u && size.dynamic == 0u && !resource.non_uniform && !resource.physical &&
 	    args.dynamic_offset == 0u)
 		return bound_raw(LiveBufferIndexInBounds(ctx, inst, mem, resource.element_bits, payload_in_bounds, size.bytes));
+	if (live_bounds != 0u && state.program.table_mode && resource.physical && size.dynamic == 0u &&
+	    !resource.non_uniform && args.dynamic_offset == 0u &&
+	    mem.resource < state.table_bounds.size() &&
+	    (buffer.packed_stride & IR::RuntimeBufferAddressing) == 0u)
+		return bound_raw(TableBufferIndexInBounds(ctx, mem, resource.element_bits, payload_in_bounds, size.bytes,
+		                                          index_arg, voffset_arg));
 	if (!structured && !indexed && live_bounds == 0u) return bound_raw(payload_in_bounds);
 	const auto stride = BufferStrideValue(state, mem, buffer.packed_stride);
 	const auto bytes = size.dynamic != 0u && !resource.physical ? resource.byte_size
