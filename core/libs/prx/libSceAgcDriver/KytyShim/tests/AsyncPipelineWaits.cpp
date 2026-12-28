@@ -2394,6 +2394,106 @@ void ReadyNonBlockingSkipsLibraryLinkOnMiss() {
 	scheduler.Finish();
 }
 
+struct NativeLinkSpyState {
+	PFN_vkCreateGraphicsPipelines real_create   = nullptr;
+	std::atomic<uint32_t>         library_calls = 0;
+	std::atomic<uint32_t>         link_calls    = 0;
+	std::atomic<uint32_t>         whole_calls   = 0;
+};
+
+NativeLinkSpyState g_native_link_spy;
+
+VKAPI_ATTR VkResult VKAPI_CALL SpyNativeCreateGraphicsPipelines(
+    VkDevice device, VkPipelineCache cache, uint32_t count, const VkGraphicsPipelineCreateInfo* infos,
+    const VkAllocationCallbacks* allocator, VkPipeline* pipelines) {
+	for (uint32_t i = 0; i < count; ++i) {
+		bool is_library = (infos[i].flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) != 0;
+		bool is_link    = false;
+		for (auto* next = static_cast<const VkBaseInStructure*>(infos[i].pNext); next != nullptr; next = next->pNext) {
+			if (next->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT) is_library = true;
+			if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) is_link = true;
+		}
+		if (is_library) g_native_link_spy.library_calls.fetch_add(1, std::memory_order_relaxed);
+		if (is_link) g_native_link_spy.link_calls.fetch_add(1, std::memory_order_relaxed);
+		if (!is_library && !is_link) g_native_link_spy.whole_calls.fetch_add(1, std::memory_order_relaxed);
+	}
+	return g_native_link_spy.real_create(device, cache, count, infos, allocator, pipelines);
+}
+
+void AsyncNativeGraphicsSkipsLibraries() {
+	KytyShimTests::TestVulkanDevice gpu;
+	if (const auto* unavailable = gpu.InitializeWithGraphicsPipelineLibrary(false, true)) {
+		Require(std::getenv("ANYPS5_REQUIRE_VULKAN") == nullptr, unavailable);
+		return;
+	}
+	Require(gpu.graphics.CreateAllocator(), "could not create the Vulkan allocator");
+	auto& graphics = gpu.graphics;
+	if (!graphics.pipeline_library_enabled) return;
+	struct RestoreBinary {
+		GraphicContext& graphics;
+		bool            binary_enabled;
+		~RestoreBinary() { graphics.compute_pipeline_binaries = binary_enabled; }
+	} restore_binary {graphics, graphics.compute_pipeline_binaries};
+	graphics.compute_pipeline_binaries = false;
+
+	struct RestoreCreate {
+		PFN_vkCreateGraphicsPipelines create;
+		RestoreCreate(): create(VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines) {
+			g_native_link_spy.real_create = create;
+			g_native_link_spy.library_calls.store(0, std::memory_order_relaxed);
+			g_native_link_spy.link_calls.store(0, std::memory_order_relaxed);
+			g_native_link_spy.whole_calls.store(0, std::memory_order_relaxed);
+			VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = SpyNativeCreateGraphicsPipelines;
+		}
+		~RestoreCreate() {
+			VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = create;
+			g_native_link_spy.real_create                           = nullptr;
+		}
+	} restore_create;
+
+	RenderContext     render(graphics, {});
+	auto&             cache     = render.GetPipelineCache();
+	auto&             scheduler = render.GetCommandScheduler();
+	Require(Access::AsyncWorkersRunning(cache), "the pipeline cache started no async workers for native test");
+	HW::Context       hw_ctx;
+	HW::ClipControl   clip {};
+	clip.dx_clip_space = true;
+	hw_ctx.SetClipControl(clip);
+	HW::UserConfig    hw_ucfg;
+	HW::Shader        hw_sh;
+	scheduler.Begin(hw_ctx, hw_ucfg, hw_sh);
+	const GraphicsModules draw(graphics);
+
+	DrawRenderState state {};
+	state.vertex_info[0].stage.module = &draw.vertex;
+	state.ps_active                   = true;
+	state.ps_input_info.stage.module  = &draw.pixel;
+	state.topology                    = vk::PrimitiveTopology::eTriangleList;
+	DrawTargets targets {};
+	targets.color_count                     = 1u;
+	targets.colors[0].image_id              = ImageId {1u};
+	targets.colors[0].target_slot           = 0u;
+	targets.colors[0].desc.view_info.format = vk::Format::eR8G8B8A8Unorm;
+	targets.colors[0].desc.info.samples     = 1u;
+
+	PipelineCache::Pipeline* built = nullptr;
+	const auto               until = std::chrono::steady_clock::now() + 5s;
+	while (std::chrono::steady_clock::now() < until) {
+		built = cache.GetGraphicsPipeline(scheduler.Current(), state, targets, true, true, false);
+		if (built != nullptr) break;
+		std::this_thread::sleep_for(1ms);
+	}
+	Require(built != nullptr && built->pipeline != nullptr && built->native_bindings,
+	        "async native graphics pipeline did not complete");
+	Check(g_native_link_spy.whole_calls.load(std::memory_order_relaxed) >= 1u,
+	      "async native graphics pipeline did not compile a whole pipeline");
+	Check(g_native_link_spy.library_calls.load(std::memory_order_relaxed) == 0u,
+	      "async native graphics pipeline created graphics pipeline libraries");
+	Check(g_native_link_spy.link_calls.load(std::memory_order_relaxed) == 0u,
+	      "async native graphics pipeline linked graphics pipeline libraries");
+	scheduler.Finish();
+}
+
 void CheckPipelineLruEviction() {
 	KytyShimTests::TestVulkanDevice gpu;
 	if (const auto* unavailable = gpu.Initialize(false, true)) {
@@ -3533,6 +3633,7 @@ extern "C" int RunKytyAsyncPipelineWaitsTest() {
 		}
 		CheckPipelineLruEviction();
 		ReadyNonBlockingSkipsLibraryLinkOnMiss();
+		AsyncNativeGraphicsSkipsLibraries();
 		if (g_failures != 0) return 1;
 		std::printf("%s: ok\n", Name);
 		return 0;
