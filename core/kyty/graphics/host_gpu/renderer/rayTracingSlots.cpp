@@ -1776,6 +1776,19 @@ bool RayTracing::RecordBuildBatch(CommandRecorder& command, bool urgent_only, bo
 	                     PoolCapacity,                     walk_count,
 	                     ChangedCapacity,                  m_prepare_id,
 	                     m_blas_flags};
+	const auto* fault_buffer = m_buffer_cache.GetFaultBuffer();
+	const std::array<vk::DescriptorBufferInfo, WalkBindings> walk_infos {{
+	    {fault_buffer->Handle(), 0, fault_buffer->Size()},
+	}};
+	std::array<vk::WriteDescriptorSet, WalkBindings> walk_writes {};
+	for (uint32_t i = 0; i < WalkBindings; i++) {
+		walk_writes[i].dstBinding      = i;
+		walk_writes[i].descriptorCount = 1;
+		walk_writes[i].descriptorType  = vk::DescriptorType::eStorageBuffer;
+		walk_writes[i].pBufferInfo     = &walk_infos[i];
+	}
+	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_blas_layout, 0, WalkBindings,
+	                             walk_writes.data());
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_blas_pipeline);
 	command.pushConstants(m_blas_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
 	if (walk_count != jobs.size()) {
@@ -1902,10 +1915,11 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
                                const TlasSource& source, const vk::DescriptorBufferInfo& flattened_srt,
                                uint64_t frame, uint64_t shader_hash, bool count_rays, bool per_lane,
                                uint32_t context) {
-	CommandRecorder cmd = command;
+	(void)command;
 	if (!m_enabled || context >= MaxContexts) {
 		return;
 	}
+	CommandRecorder cmd = m_scheduler.Current().Handle();
 	if (!source.program.empty() && user_pointer == 0) {
 		InvalidateContext(cmd, context);
 		return;

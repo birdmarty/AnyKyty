@@ -1023,13 +1023,16 @@ void RenderExecutor::CommitThinDispatch(CommandBuffer& buffer, BoundDispatchEntr
 	if (bound.uses_image_heap) {
 		m_context.GetImageHeap().Commit(buffer, vk::PipelineBindPoint::eCompute, bound.layout);
 	}
-
+	const auto                                                     heap_tick = m_context.GetCommandScheduler().CurrentTick();
 	const std::array<std::span<const uint32_t>, 2>                 shader_data_spans {shader_data, {}};
 	const std::array<std::span<const uint32_t>, 2>                 srt_overrides {srt_override, {}};
 	const std::array<std::span<const vk::DescriptorBufferInfo>, 2> buffer_overrides {buffer_override, {}};
 	const std::array<std::span<const vk::DescriptorBufferInfo>, 2> uniform_overrides {uniform_override, {}};
 	CommitBoundSet(buffer, vk::PipelineBindPoint::eCompute, bound.layout, bound.set, shader_data_spans, srt_overrides,
 	               buffer_overrides, uniform_overrides);
+	if (bound.uses_image_heap && m_context.GetCommandScheduler().CurrentTick() != heap_tick) {
+		m_context.GetImageHeap().Commit(buffer, vk::PipelineBindPoint::eCompute, bound.layout);
+	}
 
 	const auto vk_buffer = buffer.Handle();
 	if (!bound.stage_push.uses_shader_data_buffer &&
@@ -2359,14 +2362,34 @@ void RenderExecutor::CommitThinDraw(
 	}
 
 	m_context.GetOcclusionQueries().WriteForReaders();
+	auto&      scheduler = m_context.GetCommandScheduler();
+	auto       tick      = scheduler.CurrentTick();
+	const auto heap_tick = tick;
+	for (uint32_t pass = 0; pass < 2u; ++pass) {
+		bool rotated = false;
+		for (uint32_t i = 0; i < bound.set_count; ++i) {
+			CommitBoundSet(buffer, vk::PipelineBindPoint::eGraphics, bound.layout, bound.sets[i], stage_data_spans,
+			               stage_srt_overrides, stage_buffer_overrides, stage_uniform_overrides);
+			const auto now_tick = scheduler.CurrentTick();
+			if (now_tick != tick) {
+				tick = now_tick;
+				if (i > 0u) {
+					rotated = true;
+					break;
+				}
+			}
+		}
+		if (!rotated) {
+			break;
+		}
+	}
+	if (bound.uses_image_heap && scheduler.CurrentTick() != heap_tick) {
+		m_context.GetImageHeap().Commit(buffer, vk::PipelineBindPoint::eGraphics, bound.layout);
+	}
 	const auto vk_buffer = buffer.Handle();
 	if (vertex_bindings.count != 0) {
 		vk_buffer.bindVertexBuffers2(0, vertex_bindings.count, vertex_bindings.buffers.data(),
 		                             vertex_bindings.offsets.data(), vertex_bindings.sizes.data(), nullptr);
-	}
-	for (uint32_t i = 0; i < bound.set_count; ++i) {
-		CommitBoundSet(buffer, vk::PipelineBindPoint::eGraphics, bound.layout, bound.sets[i], stage_data_spans,
-		               stage_srt_overrides, stage_buffer_overrides, stage_uniform_overrides);
 	}
 	if (index_vk_buffer != nullptr) {
 		vk_buffer.bindIndexBuffer(index_vk_buffer, index_offset, index_type);
