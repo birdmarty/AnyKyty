@@ -48,6 +48,23 @@ struct PipelineCacheTestAccess {
 		cache.UnlockPrograms();
 		return ok;
 	}
+
+	static void SeedRegistrationQueue(PipelineCache& cache, uint32_t compiled_count, bool hold_startup) {
+		cache.SeedRegistrationQueueForTest(compiled_count, hold_startup);
+	}
+
+	static bool HasComputeProgram(PipelineCache& cache, uint64_t hash) KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		cache.LockPrograms();
+		bool ok = false;
+		for (const auto& [key, program]: cache.m_program_cache) {
+			if (key.stage == ShaderType::Compute && key.hash == hash && !program.modules.empty()) {
+				ok = true;
+				break;
+			}
+		}
+		cache.UnlockPrograms();
+		return ok;
+	}
 };
 
 }
@@ -351,6 +368,32 @@ void RunTests(GraphicContext& graphics) {
 		}
 		cache.reset();
 		Check(true, "burst registration followed by immediate PipelineCache teardown completed cleanly");
+	}
+
+	{
+		std::error_code ec;
+		fs::remove_all("_PipelineCache", ec);
+		PipelineCache  cache(graphics, &heap, {}, true, 2, 2);
+		uint32_t       done          = 0;
+		uint32_t       total         = 0;
+		bool           memory_paused = false;
+		Check(cache.WaitForStartupManifest(100ms, done, total, memory_paused), "startup released before ordering test");
+		Check(cache.WaitForRegistrationPrecompile(5s), "queue drained before ordering test");
+		ComputeFixture cs_big(300, 64, 1, 1, 2, true);
+		ComputeFixture cs_small(6, 64, 1, 1, 2, true);
+		const uint64_t big_hash   = XXH3_64bits(cs_big.code.data(), cs_big.code.size() * sizeof(uint32_t));
+		const uint64_t small_hash = XXH3_64bits(cs_small.code.data(), cs_small.code.size() * sizeof(uint32_t));
+		PipelineCacheTestAccess::SeedRegistrationQueue(cache, 255u, true);
+		AgcDriverRegisterShader_nid_postfix(&cs_big.shader);
+		AgcDriverRegisterShader_nid_postfix(&cs_small.shader);
+		PipelineCacheTestAccess::SeedRegistrationQueue(cache, 255u, false);
+		Check(cache.WaitForRegistrationPrecompile(15s), "smallest-first registration precompile drained");
+		const auto st = cache.GetRegistrationPrecompileStats();
+		Check(PipelineCacheTestAccess::HasComputeProgram(cache, small_hash),
+		      "smallest-first selects smaller compute shader ahead of larger FIFO entry");
+		Check(!PipelineCacheTestAccess::HasComputeProgram(cache, big_hash),
+		      "larger FIFO entry is deferred past budget after smaller shader compiles");
+		Check(st.skipped_budget >= 1u, "deferred larger entry is counted in skipped_budget");
 	}
 }
 
