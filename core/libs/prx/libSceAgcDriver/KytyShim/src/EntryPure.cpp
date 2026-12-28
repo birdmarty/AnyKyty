@@ -9,6 +9,13 @@
 #include <stdexcept>
 #ifdef _WIN32
 #include <windows.h>
+#elif defined(__linux__)
+#include <sys/mman.h>
+#include <sys/uio.h>
+#include <unistd.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #else
 #include <sys/mman.h>
 #include <unistd.h>
@@ -46,7 +53,46 @@ const std::uint32_t* IndirectTarget(std::uint32_t low, std::uint32_t high) {
     return reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(low & ~3u) | (static_cast<std::uintptr_t>(high & 0xffffu) << 32u));
 }
 
-std::optional<std::uint32_t> ScanIndirect(std::span<const std::uint32_t> commands, std::span<const std::uint32_t> pending, std::size_t depth, std::size_t& budget) {
+#if !defined(_WIN32) && !defined(__linux__) && !defined(__APPLE__)
+bool ReadableMappedRange(const void* pointer, std::size_t bytes) {
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    if (address == 0 || (address & 3u) != 0) return false;
+    const auto page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
+    if (page == 0 || address > std::numeric_limits<std::uintptr_t>::max() - page ||
+        bytes > std::numeric_limits<std::uintptr_t>::max() - address - page) {
+        return false;
+    }
+    if (bytes == 0) return true;
+    const auto begin = address & ~(page - 1u);
+    const auto end = (address + bytes + page - 1u) & ~(page - 1u);
+    return msync(reinterpret_cast<void*>(begin), end - begin, MS_ASYNC) == 0;
+}
+#endif
+
+bool ReadMappedIndirect(const void* pointer, void* destination, std::size_t bytes) {
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    if (address == 0 || (address & 3u) != 0) return false;
+    if (bytes == 0) return true;
+#ifdef _WIN32
+    SIZE_T copied = 0;
+    return ReadProcessMemory(GetCurrentProcess(), pointer, destination, bytes, &copied) != 0 && copied == bytes;
+#elif defined(__linux__)
+    iovec local{destination, bytes};
+    iovec remote{const_cast<void*>(pointer), bytes};
+    const auto copied = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+    return copied >= 0 && static_cast<std::size_t>(copied) == bytes;
+#elif defined(__APPLE__)
+    mach_vm_size_t copied = 0;
+    return mach_vm_read_overwrite(mach_task_self(), reinterpret_cast<mach_vm_address_t>(pointer), bytes,
+        reinterpret_cast<mach_vm_address_t>(destination), &copied) == KERN_SUCCESS && copied == bytes;
+#else
+    if (!ReadableMappedRange(pointer, bytes)) return false;
+    std::memcpy(destination, pointer, bytes);
+    return true;
+#endif
+}
+
+std::optional<std::uint32_t> ScanIndirect(std::span<const std::uint32_t> commands, std::span<const std::uint32_t> pending, std::size_t depth, std::size_t& budget, ReadIndirectBuffer read) {
     for (std::size_t cursor = 0; cursor < commands.size();) {
         const auto header = commands[cursor];
         const auto words = PacketWords(header);
@@ -66,8 +112,13 @@ std::optional<std::uint32_t> ScanIndirect(std::span<const std::uint32_t> command
                 targetWords = packet[10] & 0xfffffu;
             }
             if (target != nullptr && targetWords != 0 && targetWords <= budget) {
-                budget -= targetWords;
-                if (const auto token = ScanIndirect(std::span(target, targetWords), pending, depth + 1, budget)) return token;
+                const auto bytes = targetWords * sizeof(std::uint32_t);
+                std::vector<std::uint32_t> copy(targetWords);
+                const bool ok = read != nullptr ? read(target, copy.data(), bytes) : ReadMappedIndirect(target, copy.data(), bytes);
+                if (ok) {
+                    budget -= targetWords;
+                    if (const auto token = ScanIndirect(copy, pending, depth + 1, budget, read)) return token;
+                }
             }
         }
         cursor += words;
@@ -125,10 +176,10 @@ std::vector<EopFlipPoint> FindEopFlipPoints(std::span<const std::uint32_t> comma
     return points;
 }
 
-std::optional<std::uint32_t> FindIndirectEopToken(std::span<const std::uint32_t> commands, std::span<const std::uint32_t> pending) {
+std::optional<std::uint32_t> FindIndirectEopToken(std::span<const std::uint32_t> commands, std::span<const std::uint32_t> pending, ReadIndirectBuffer read) {
     if (pending.empty()) return std::nullopt;
     std::size_t budget = IndirectScanWords;
-    return ScanIndirect(commands, pending, 0, budget);
+    return ScanIndirect(commands, pending, 0, budget, read);
 }
 
 std::size_t DisplayBufferBytes(const AgcDriver::DisplayBuffer& buffer) {
