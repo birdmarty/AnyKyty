@@ -574,8 +574,10 @@ bool PipelineLibraries::Link(PipelineCache::Pipeline& pipeline, const GraphicsPi
 		return false;
 	}
 	const auto started = std::chrono::steady_clock::now();
-	const vk::PipelineCreateFlags flags = cache_only ? vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired
-	                                                : vk::PipelineCreateFlags {};
+	const vk::PipelineCreateFlags flags =
+	    (cache_only || m_graphics.pipeline_cache_lookup_enabled)
+	        ? vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired
+	        : vk::PipelineCreateFlags {};
 	pipeline.pipeline  = LinkGraphicsPipeline(m_graphics, pipeline.pipeline_layout, key, linked, flags);
 	m_link_ns.fetch_add(Elapsed(started), std::memory_order_relaxed);
 	if (m_graphics.fn_get_shader_info && mesh && stages[3] != nullptr && pipeline.pipeline &&
