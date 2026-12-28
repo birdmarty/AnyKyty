@@ -1057,7 +1057,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
             });
             {
                 std::lock_guard lock(flipQueue->mutex);
-                if (!flipQueue->requests.empty()) {
+                if (!current && !flipQueue->hold.Held() && !flipQueue->requests.empty()) {
                     current = std::move(flipQueue->requests.front());
                     flipQueue->requests.pop_front();
                 }
