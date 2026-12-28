@@ -4,6 +4,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
+#include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
 #include <algorithm>
@@ -16,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <ranges>
@@ -637,6 +639,61 @@ int DrawGplGeneratedModuleLifetime() {
 		Require(g_spy.destroyed == 2u && g_spy.live.size() == gpl_created &&
 		            g_spy.destroyed_before_pipeline == 0u,
 		        "retiring a library must destroy its generated task shader after its pipeline");
+	}
+
+	{
+		namespace fs = std::filesystem;
+		const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+		const auto store_path = fs::temp_directory_path() / ("kyty-gpl-stored-" + std::to_string(nonce));
+		{
+			std::ofstream out(store_path, std::ios::binary | std::ios::trunc);
+			out.write(reinterpret_cast<const char*>(SolidPixelSpirv.data()),
+			          static_cast<std::streamsize>(SolidPixelSpirv.size() * sizeof(uint32_t)));
+		}
+		const auto store_file = StoreFile::Open(store_path);
+		Require(store_file != nullptr, "could not open temporary stored SPIR-V file");
+		const auto decode_raw = [](std::span<const uint8_t> frame, uint64_t, bool, std::vector<uint32_t>& spirv) {
+			if (frame.empty() || frame.size() % sizeof(uint32_t) != 0) return false;
+			spirv.resize(frame.size() / sizeof(uint32_t));
+			std::memcpy(spirv.data(), frame.data(), frame.size());
+			return true;
+		};
+		ShaderModule stored_ps {};
+		stored_ps.info.stage       = ShaderType::Pixel;
+		stored_ps.info.shader_hash = 0x7069786500000505ull;
+		stored_ps.stored = std::make_shared<StoredSpirv>(
+		    store_file, 0u, static_cast<uint32_t>(SolidPixelSpirv.size() * sizeof(uint32_t)), 0u, false, decode_raw,
+		    false);
+		auto stored_key = mesh_key;
+		stored_key.stage_ids = {0u, 0u, 0u, 505u};
+		const PipelineLibraries::Stages stored_stages {nullptr, nullptr, nullptr, &stored_ps};
+		uint32_t stored_created_before = 0;
+		uint32_t stored_destroyed_before = 0;
+		{
+			std::lock_guard lock(g_spy.mutex);
+			stored_created_before = g_spy.created;
+			stored_destroyed_before = g_spy.destroyed;
+			g_spy.pipelines_destroyed = 0;
+			g_spy.destroyed_before_pipeline = 0;
+		}
+		Require(libraries->PrepareStage(stored_key, stored_stages, true, true),
+		        "stored fragment library did not build");
+		{
+			std::lock_guard lock(g_spy.mutex);
+			Require(g_spy.created == stored_created_before + 1u,
+			        "stored fragment library did not acquire a shader module");
+			Require(g_spy.destroyed == stored_destroyed_before,
+			        "stored shader module was destroyed before GPL library destruction");
+		}
+		Require(libraries->ReleaseUnused(std::chrono::seconds(0)) == 1u,
+		        "stored fragment library was not released");
+		{
+			std::lock_guard lock(g_spy.mutex);
+			Require(g_spy.destroyed == stored_destroyed_before + 1u && g_spy.destroyed_before_pipeline == 0u,
+			        "retiring a stored library must release its shader module after destroying its pipeline");
+		}
+		std::error_code remove_error;
+		fs::remove(store_path, remove_error);
 	}
 
 	auto depth_key                        = mesh_key;
