@@ -9,6 +9,7 @@
 #include "gpu_blit_shaders/gpu_mesh_indirect_spv.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/pipelineInputAudit.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -248,6 +249,7 @@ constexpr uint32_t                MaxComputeBinaryBytes = 32u << 20;
 constexpr std::array<char, 8>     ComputeBinaryInlineMagic {'K', 'Y', 'T', 'Y', 'C', 'B', '1', '\0'};
 constexpr std::array<char, 8>     ComputeBinaryIndexMagic {'K', 'Y', 'T', 'Y', 'C', 'B', '2', '\0'};
 std::atomic<uint64_t>             g_compute_binary_files {0};
+std::atomic<PipelineBinaryKeyObserver> g_binary_key_observer {nullptr};
 
 BinaryCaptureGate<256> g_binary_capture;
 
@@ -1368,6 +1370,327 @@ bool PromoteSiblingComputeBinary(const std::filesystem::path& sibling_path,
 	return ReplaceComputeBinaryFile(target_path, parts);
 }
 
+struct DeterministicKeyBuilder {
+	std::vector<uint8_t> bytes;
+
+	void Raw(const void* data, size_t size) {
+		if (size == 0) return;
+		const auto* ptr = static_cast<const uint8_t*>(data);
+		bytes.insert(bytes.end(), ptr, ptr + size);
+	}
+	template <typename T>
+	void Val(const T& value) {
+		static_assert(std::is_trivially_copyable_v<T>);
+		Raw(&value, sizeof(value));
+	}
+	void U64(uint64_t value) { Val(value); }
+	void U32(uint32_t value) { Val(value); }
+	void F32(float value) { Val(value); }
+	void Str(const char* value) {
+		if (value == nullptr) {
+			U32(0xffffffffu);
+			return;
+		}
+		const auto len = std::strlen(value);
+		U32(static_cast<uint32_t>(len));
+		Raw(value, len);
+	}
+	[[nodiscard]] ComputeBinaryKey Finalize() const {
+		ComputeBinaryKey out;
+		out.size = VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR;
+		const auto first  = XXH3_128bits_withSeed(bytes.data(), bytes.size(), 0u);
+		const auto second = XXH3_128bits_withSeed(bytes.data(), bytes.size(), 0x9e3779b97f4a7c15ull);
+		std::memcpy(out.bytes.data(), &first, sizeof(first));
+		std::memcpy(out.bytes.data() + sizeof(first), &second, sizeof(second));
+		return out;
+	}
+};
+
+constexpr VkPipelineCreateFlags2KHR MaskedCreateFlags(uint64_t raw) noexcept {
+	constexpr uint64_t IgnoreMask = static_cast<uint64_t>(VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) |
+	                                static_cast<uint64_t>(VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR);
+	return static_cast<VkPipelineCreateFlags2KHR>(raw & ~IgnoreMask);
+}
+
+bool AppendStageToKey(DeterministicKeyBuilder& builder, vk::Device device, const VkPipelineShaderStageCreateInfo& stage) {
+	builder.U32(stage.flags);
+	builder.U32(static_cast<uint32_t>(stage.stage));
+	builder.Str(stage.pName);
+	const auto spirv = MemoryTelemetry::ShaderModuleSpirvHash(device, stage.module);
+	if (!spirv) return false;
+	builder.U64(spirv->first);
+	builder.U64(spirv->second);
+	const auto spec = PipelineInputAudit::Specialization(stage.pSpecializationInfo);
+	if (!spec) return false;
+	builder.U64(*spec);
+	for (const auto* next = static_cast<const VkBaseInStructure*>(stage.pNext); next != nullptr; next = next->pNext) {
+		if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO) {
+			const auto& sg = *reinterpret_cast<const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo*>(next);
+			builder.U32(static_cast<uint32_t>(sg.sType));
+			builder.U32(sg.requiredSubgroupSize);
+		} else {
+			return false;
+		}
+	}
+	builder.U32(0u);
+	return true;
+}
+
+bool AppendLayoutToKey(DeterministicKeyBuilder& builder, vk::Device device, VkPipelineLayout layout) {
+	if (layout == VK_NULL_HANDLE) {
+		builder.U32(0u);
+		return true;
+	}
+	const auto hash = MemoryTelemetry::PipelineLayoutHash(device, layout);
+	if (!hash) return false;
+	builder.U32(1u);
+	builder.U64(*hash);
+	return true;
+}
+
+std::optional<ComputeBinaryKey> BuildDeterministicPipelineKey(vk::Device device,
+                                                              const vk::ComputePipelineCreateInfo& info) {
+	const auto& raw = static_cast<const VkComputePipelineCreateInfo&>(info);
+	DeterministicKeyBuilder builder;
+	builder.U32(1u);
+	uint64_t flags = static_cast<uint64_t>(raw.flags);
+	for (const auto* next = static_cast<const VkBaseInStructure*>(raw.pNext); next != nullptr; next = next->pNext) {
+		if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR) {
+			flags = reinterpret_cast<const VkPipelineCreateFlags2CreateInfoKHR*>(next)->flags;
+		} else {
+			return std::nullopt;
+		}
+	}
+	builder.U64(MaskedCreateFlags(flags));
+	if (!AppendStageToKey(builder, device, raw.stage)) return std::nullopt;
+	if (!AppendLayoutToKey(builder, device, raw.layout)) return std::nullopt;
+	return builder.Finalize();
+}
+
+std::optional<ComputeBinaryKey> BuildDeterministicPipelineKey(vk::Device device,
+                                                              const vk::GraphicsPipelineCreateInfo& info) {
+	const auto& raw = static_cast<const VkGraphicsPipelineCreateInfo&>(info);
+	if (raw.renderPass != VK_NULL_HANDLE) return std::nullopt;
+	DeterministicKeyBuilder builder;
+	builder.U32(2u);
+	uint64_t flags = static_cast<uint64_t>(raw.flags);
+	uint32_t gpl_flags = 0u;
+	bool     has_gpl = false;
+	bool     has_rendering = false;
+	for (const auto* next = static_cast<const VkBaseInStructure*>(raw.pNext); next != nullptr; next = next->pNext) {
+		if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR) {
+			flags = reinterpret_cast<const VkPipelineCreateFlags2CreateInfoKHR*>(next)->flags;
+		} else if (next->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT) {
+			has_gpl = true;
+			gpl_flags = reinterpret_cast<const VkGraphicsPipelineLibraryCreateInfoEXT*>(next)->flags;
+		} else if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
+			const auto& rendering = *reinterpret_cast<const VkPipelineRenderingCreateInfo*>(next);
+			has_rendering = true;
+			builder.U32(static_cast<uint32_t>(rendering.sType));
+			builder.U32(rendering.viewMask);
+			builder.U32(rendering.colorAttachmentCount);
+			if (rendering.colorAttachmentCount != 0 && rendering.pColorAttachmentFormats == nullptr) return std::nullopt;
+			for (uint32_t i = 0; i < rendering.colorAttachmentCount; ++i) {
+				builder.U32(static_cast<uint32_t>(rendering.pColorAttachmentFormats[i]));
+			}
+			builder.U32(static_cast<uint32_t>(rendering.depthAttachmentFormat));
+			builder.U32(static_cast<uint32_t>(rendering.stencilAttachmentFormat));
+		} else {
+			return std::nullopt;
+		}
+	}
+	builder.U64(MaskedCreateFlags(flags));
+	builder.U32(has_gpl ? 1u : 0u);
+	builder.U32(gpl_flags);
+	builder.U32(has_rendering ? 1u : 0u);
+	builder.U32(raw.subpass);
+	if (!AppendLayoutToKey(builder, device, raw.layout)) return std::nullopt;
+	builder.U32(raw.stageCount);
+	if (raw.stageCount != 0 && raw.pStages == nullptr) return std::nullopt;
+	for (uint32_t i = 0; i < raw.stageCount; ++i) {
+		if (!AppendStageToKey(builder, device, raw.pStages[i])) return std::nullopt;
+	}
+	if (raw.pVertexInputState != nullptr) {
+		const auto& vi = *raw.pVertexInputState;
+		if (vi.pNext != nullptr) return std::nullopt;
+		builder.U32(1u);
+		builder.U32(vi.flags);
+		builder.U32(vi.vertexBindingDescriptionCount);
+		if (vi.vertexBindingDescriptionCount != 0 && vi.pVertexBindingDescriptions == nullptr) return std::nullopt;
+		for (uint32_t i = 0; i < vi.vertexBindingDescriptionCount; ++i) {
+			const auto& b = vi.pVertexBindingDescriptions[i];
+			builder.U32(b.binding);
+			builder.U32(b.stride);
+			builder.U32(static_cast<uint32_t>(b.inputRate));
+		}
+		builder.U32(vi.vertexAttributeDescriptionCount);
+		if (vi.vertexAttributeDescriptionCount != 0 && vi.pVertexAttributeDescriptions == nullptr) return std::nullopt;
+		for (uint32_t i = 0; i < vi.vertexAttributeDescriptionCount; ++i) {
+			const auto& a = vi.pVertexAttributeDescriptions[i];
+			builder.U32(a.location);
+			builder.U32(a.binding);
+			builder.U32(static_cast<uint32_t>(a.format));
+			builder.U32(a.offset);
+		}
+	} else {
+		builder.U32(0u);
+	}
+	if (raw.pInputAssemblyState != nullptr) {
+		const auto& ia = *raw.pInputAssemblyState;
+		if (ia.pNext != nullptr) return std::nullopt;
+		builder.U32(1u);
+		builder.U32(ia.flags);
+		builder.U32(static_cast<uint32_t>(ia.topology));
+		builder.U32(ia.primitiveRestartEnable);
+	} else {
+		builder.U32(0u);
+	}
+	if (raw.pTessellationState != nullptr) {
+		const auto& ts = *raw.pTessellationState;
+		if (ts.pNext != nullptr) return std::nullopt;
+		builder.U32(1u);
+		builder.U32(ts.flags);
+		builder.U32(ts.patchControlPoints);
+	} else {
+		builder.U32(0u);
+	}
+	if (raw.pViewportState != nullptr) {
+		const auto& vp = *raw.pViewportState;
+		builder.U32(1u);
+		builder.U32(vp.flags);
+		builder.U32(vp.viewportCount);
+		builder.U32(vp.scissorCount);
+		if (vp.pViewports != nullptr) {
+			builder.U32(1u);
+			for (uint32_t i = 0; i < vp.viewportCount; ++i) builder.Val(vp.pViewports[i]);
+		} else {
+			builder.U32(0u);
+		}
+		if (vp.pScissors != nullptr) {
+			builder.U32(1u);
+			for (uint32_t i = 0; i < vp.scissorCount; ++i) builder.Val(vp.pScissors[i]);
+		} else {
+			builder.U32(0u);
+		}
+		for (const auto* next = static_cast<const VkBaseInStructure*>(vp.pNext); next != nullptr; next = next->pNext) {
+			if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT) {
+				builder.U32(static_cast<uint32_t>(next->sType));
+				builder.U32(reinterpret_cast<const VkPipelineViewportDepthClipControlCreateInfoEXT*>(next)->negativeOneToOne);
+			} else {
+				return std::nullopt;
+			}
+		}
+	} else {
+		builder.U32(0u);
+	}
+	if (raw.pRasterizationState != nullptr) {
+		const auto& rs = *raw.pRasterizationState;
+		builder.U32(1u);
+		builder.U32(rs.flags);
+		builder.U32(rs.depthClampEnable);
+		builder.U32(rs.rasterizerDiscardEnable);
+		builder.U32(static_cast<uint32_t>(rs.polygonMode));
+		builder.U32(rs.cullMode);
+		builder.U32(static_cast<uint32_t>(rs.frontFace));
+		builder.U32(rs.depthBiasEnable);
+		builder.F32(rs.depthBiasConstantFactor);
+		builder.F32(rs.depthBiasClamp);
+		builder.F32(rs.depthBiasSlopeFactor);
+		builder.F32(rs.lineWidth);
+		for (const auto* next = static_cast<const VkBaseInStructure*>(rs.pNext); next != nullptr; next = next->pNext) {
+			if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT) {
+				const auto& dc = *reinterpret_cast<const VkPipelineRasterizationDepthClipStateCreateInfoEXT*>(next);
+				builder.U32(static_cast<uint32_t>(dc.sType));
+				builder.U32(dc.flags);
+				builder.U32(dc.depthClipEnable);
+			} else if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT) {
+				const auto& pv = *reinterpret_cast<const VkPipelineRasterizationProvokingVertexStateCreateInfoEXT*>(next);
+				builder.U32(static_cast<uint32_t>(pv.sType));
+				builder.U32(static_cast<uint32_t>(pv.provokingVertexMode));
+			} else {
+				return std::nullopt;
+			}
+		}
+	} else {
+		builder.U32(0u);
+	}
+	if (raw.pMultisampleState != nullptr) {
+		const auto& ms = *raw.pMultisampleState;
+		if (ms.pNext != nullptr) return std::nullopt;
+		builder.U32(1u);
+		builder.U32(ms.flags);
+		builder.U32(static_cast<uint32_t>(ms.rasterizationSamples));
+		builder.U32(ms.sampleShadingEnable);
+		builder.F32(ms.minSampleShading);
+		builder.U32(ms.alphaToCoverageEnable);
+		builder.U32(ms.alphaToOneEnable);
+		if (ms.pSampleMask != nullptr) {
+			const uint32_t words = (static_cast<uint32_t>(ms.rasterizationSamples) + 31u) / 32u;
+			builder.U32(words);
+			for (uint32_t i = 0; i < words; ++i) builder.U32(ms.pSampleMask[i]);
+		} else {
+			builder.U32(0u);
+		}
+	} else {
+		builder.U32(0u);
+	}
+	if (raw.pDepthStencilState != nullptr) {
+		const auto& ds = *raw.pDepthStencilState;
+		if (ds.pNext != nullptr) return std::nullopt;
+		builder.U32(1u);
+		builder.U32(ds.flags);
+		builder.U32(ds.depthTestEnable);
+		builder.U32(ds.depthWriteEnable);
+		builder.U32(static_cast<uint32_t>(ds.depthCompareOp));
+		builder.U32(ds.depthBoundsTestEnable);
+		builder.U32(ds.stencilTestEnable);
+		builder.Val(ds.front);
+		builder.Val(ds.back);
+		builder.F32(ds.minDepthBounds);
+		builder.F32(ds.maxDepthBounds);
+	} else {
+		builder.U32(0u);
+	}
+	if (raw.pColorBlendState != nullptr) {
+		const auto& cb = *raw.pColorBlendState;
+		if (cb.pNext != nullptr) return std::nullopt;
+		builder.U32(1u);
+		builder.U32(cb.flags);
+		builder.U32(cb.logicOpEnable);
+		builder.U32(static_cast<uint32_t>(cb.logicOp));
+		builder.U32(cb.attachmentCount);
+		if (cb.attachmentCount != 0 && cb.pAttachments == nullptr) return std::nullopt;
+		for (uint32_t i = 0; i < cb.attachmentCount; ++i) {
+			const auto& att = cb.pAttachments[i];
+			builder.U32(att.blendEnable);
+			builder.U32(static_cast<uint32_t>(att.srcColorBlendFactor));
+			builder.U32(static_cast<uint32_t>(att.dstColorBlendFactor));
+			builder.U32(static_cast<uint32_t>(att.colorBlendOp));
+			builder.U32(static_cast<uint32_t>(att.srcAlphaBlendFactor));
+			builder.U32(static_cast<uint32_t>(att.dstAlphaBlendFactor));
+			builder.U32(static_cast<uint32_t>(att.alphaBlendOp));
+			builder.U32(att.colorWriteMask);
+		}
+		for (uint32_t i = 0; i < 4; ++i) builder.F32(cb.blendConstants[i]);
+	} else {
+		builder.U32(0u);
+	}
+	if (raw.pDynamicState != nullptr) {
+		const auto& dyn = *raw.pDynamicState;
+		if (dyn.pNext != nullptr) return std::nullopt;
+		builder.U32(1u);
+		builder.U32(dyn.flags);
+		builder.U32(dyn.dynamicStateCount);
+		if (dyn.dynamicStateCount != 0 && dyn.pDynamicStates == nullptr) return std::nullopt;
+		for (uint32_t i = 0; i < dyn.dynamicStateCount; ++i) {
+			builder.U32(static_cast<uint32_t>(dyn.pDynamicStates[i]));
+		}
+	} else {
+		builder.U32(0u);
+	}
+	return builder.Finalize();
+}
+
 template <class CreateInfo>
 std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphics, CreateInfo info,
                                                   ComputePipelineCacheMode cache_mode, vk::Pipeline& pipeline,
@@ -1376,14 +1699,26 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	const auto device = graphics.device;
 	ShaderTls().last_pipeline_binary_hash = 0;
 	info.flags &= ~vk::PipelineCreateFlags(vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
-	vk::PipelineBinaryKeyKHR  exact {};
-	vk::PipelineCreateInfoKHR keyed {.pNext = &info};
-	if (device.getPipelineKeyKHR(&keyed, &exact) != vk::Result::eSuccess) {
-		return std::nullopt;
+	ComputeBinaryKey pipeline_key;
+	if (graphics.driver_id == vk::DriverId::eAmdProprietary) {
+		if (const auto deterministic = BuildDeterministicPipelineKey(device, info)) {
+			pipeline_key = *deterministic;
+		}
 	}
-	const ComputeBinaryHeader header {.device = ComputeBinaryDeviceKey(graphics), .pipeline = ComputeBinaryKeyOf(exact)};
+	if (!pipeline_key.Valid()) {
+		vk::PipelineBinaryKeyKHR  exact {};
+		vk::PipelineCreateInfoKHR keyed {.pNext = &info};
+		if (device.getPipelineKeyKHR(&keyed, &exact) != vk::Result::eSuccess) {
+			return std::nullopt;
+		}
+		pipeline_key = ComputeBinaryKeyOf(exact);
+	}
+	const ComputeBinaryHeader header {.device = ComputeBinaryDeviceKey(graphics), .pipeline = pipeline_key};
 	if (!header.device.Valid() || !header.pipeline.Valid()) {
 		return std::nullopt;
+	}
+	if (const auto observer = g_binary_key_observer.load(std::memory_order_relaxed)) {
+		observer(header.pipeline.Hash(), std::is_same_v<CreateInfo, vk::ComputePipelineCreateInfo>);
 	}
 	const auto path = BinaryCachePath(graphics.compute_pipeline_binary_directory /
 	                                  fmt::format("{:016x}-{:016x}.bin", header.device.Hash(), header.pipeline.Hash()));
@@ -1588,6 +1923,10 @@ void ClearLastPipelineBinaryHash() noexcept {
 
 uint64_t LastPipelineBinaryHash() noexcept {
 	return ShaderTls().last_pipeline_binary_hash;
+}
+
+void SetPipelineBinaryKeyObserver(PipelineBinaryKeyObserver observer) noexcept {
+	g_binary_key_observer.store(observer, std::memory_order_relaxed);
 }
 
 std::optional<std::vector<std::string>> ComputeBinaryRecordNames(const std::filesystem::path& index) {

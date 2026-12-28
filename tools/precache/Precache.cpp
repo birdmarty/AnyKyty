@@ -110,6 +110,12 @@ unsigned EnvCount(const char* name, unsigned fallback) {
 	return count > 0 ? static_cast<unsigned>(count) : fallback;
 }
 
+void ObserveBinaryKey(uint64_t hash, bool compute) {
+	std::lock_guard lock(g_binary_keys_mutex);
+	g_binary_keys.insert(hash);
+	if (compute) g_compute_binary_keys.insert(hash);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL RecordPipelineKey(VkDevice device, const VkPipelineCreateInfoKHR* info,
                                                 VkPipelineBinaryKeyKHR* key) {
 	const auto result = g_get_pipeline_key(device, info, key);
@@ -746,6 +752,7 @@ static int PrecacheMain(int argc, char** argv) {
 	    graphics.compute_pipeline_binaries && dispatcher.vkGetPipelineKeyKHR) {
 		g_get_pipeline_key = dispatcher.vkGetPipelineKeyKHR;
 		dispatcher.vkGetPipelineKeyKHR = RecordPipelineKey;
+		SetPipelineBinaryKeyObserver(&ObserveBinaryKey);
 	}
 	std::fprintf(stderr, "kyty_precache: GPU %s, store %s\n", properties.deviceName.data(), shader_store.string().c_str());
 	std::fprintf(stderr, "kyty_precache: manifest workers=%u compute driver limit=%u\n", workers, g_jobs_limit);

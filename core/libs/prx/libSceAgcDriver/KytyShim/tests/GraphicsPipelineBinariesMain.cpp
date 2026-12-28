@@ -276,7 +276,12 @@ int main(int argc, char** argv) {
             return 77;
         }
         if (seed_rc != 0) throw std::runtime_error("child seed failed");
-        const int restore_rc = runCmd(quote(self) + " --child restore " + quote(sub_dir));
+        auto restore_exe = self;
+#ifdef _WIN32
+        restore_exe = root / "kyty_xexe_restore.exe";
+        fs::copy_file(self, restore_exe, fs::copy_options::overwrite_existing);
+#endif
+        const int restore_rc = runCmd(quote(restore_exe) + " --child restore " + quote(sub_dir));
 
         const auto driver_cache = root / "driver-cache";
         fs::create_directories(driver_cache);

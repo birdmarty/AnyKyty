@@ -213,9 +213,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CountedCreateShaderModule(VkDevice device, const 
 	const auto result  = counter.create(device, info, allocator, module);
 	if (result == VK_SUCCESS && module != nullptr && *module != VK_NULL_HANDLE) {
 		std::scoped_lock lock(counter.mutex);
-		if (PipelineAuditEnabled()) {
-			counter.spirv[{device, *module}] = {XXH3_64bits(info->pCode, info->codeSize), info->codeSize / sizeof(uint32_t)};
-		}
+		counter.spirv[{device, *module}] = {XXH3_64bits(info->pCode, info->codeSize), info->codeSize / sizeof(uint32_t)};
 		if (counter.bytes.try_emplace(*module, info->codeSize).second) {
 			counter.totals.count++;
 			counter.totals.bytes += info->codeSize;
@@ -229,7 +227,7 @@ VKAPI_ATTR void VKAPI_CALL CountedDestroyShaderModule(VkDevice device, VkShaderM
 	auto& counter = ModuleCounter();
 	if (module != VK_NULL_HANDLE) {
 		std::scoped_lock lock(counter.mutex);
-		if (PipelineAuditEnabled()) counter.spirv.erase({device, module});
+		counter.spirv.erase({device, module});
 		if (const auto found = counter.bytes.find(module); found != counter.bytes.end()) {
 			counter.totals.count--;
 			counter.totals.bytes -= found->second;
@@ -403,15 +401,29 @@ void CountShaderModules() {
 		counter.destroy                  = dispatcher.vkDestroyShaderModule;
 		dispatcher.vkDestroyShaderModule = &CountedDestroyShaderModule;
 	}
-	if (PipelineAuditEnabled()) {
-		const auto install = [](auto& entry, auto& forward, auto audited) {
-			if (entry != nullptr && entry != audited) { forward = entry; entry = audited; }
-		};
-		install(dispatcher.vkCreateDescriptorSetLayout, counter.create_set, &AuditedCreateSet);
-		install(dispatcher.vkDestroyDescriptorSetLayout, counter.destroy_set, &AuditedDestroySet);
-		install(dispatcher.vkCreatePipelineLayout, counter.create_layout, &AuditedCreateLayout);
-		install(dispatcher.vkDestroyPipelineLayout, counter.destroy_layout, &AuditedDestroyLayout);
-	}
+	const auto install = [](auto& entry, auto& forward, auto audited) {
+		if (entry != nullptr && entry != audited) { forward = entry; entry = audited; }
+	};
+	install(dispatcher.vkCreateDescriptorSetLayout, counter.create_set, &AuditedCreateSet);
+	install(dispatcher.vkDestroyDescriptorSetLayout, counter.destroy_set, &AuditedDestroySet);
+	install(dispatcher.vkCreatePipelineLayout, counter.create_layout, &AuditedCreateLayout);
+	install(dispatcher.vkDestroyPipelineLayout, counter.destroy_layout, &AuditedDestroyLayout);
+}
+
+std::optional<std::pair<uint64_t, size_t>> ShaderModuleSpirvHash(vk::Device device, vk::ShaderModule module) {
+	auto&            counter = ModuleCounter();
+	std::scoped_lock lock(counter.mutex);
+	const auto       found = counter.spirv.find({static_cast<VkDevice>(device), static_cast<VkShaderModule>(module)});
+	if (found == counter.spirv.end()) return std::nullopt;
+	return found->second;
+}
+
+std::optional<uint64_t> PipelineLayoutHash(vk::Device device, vk::PipelineLayout layout) {
+	auto&            counter = ModuleCounter();
+	std::scoped_lock lock(counter.mutex);
+	const auto       found = counter.layouts.find({static_cast<VkDevice>(device), static_cast<VkPipelineLayout>(layout)});
+	if (found == counter.layouts.end()) return std::nullopt;
+	return found->second;
 }
 
 ShaderModuleTotals LiveShaderModules() {
