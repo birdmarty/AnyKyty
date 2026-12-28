@@ -5113,6 +5113,13 @@ bool PipelineCache::RunAutoPrecook(const std::stop_token&                       
 		}
 	}
 
+	std::unordered_map<uint64_t, size_t> code_word_counts;
+	code_word_counts.reserve(recipe_code.size());
+	for (const auto& [hash, words]: recipe_code) {
+		code_word_counts.emplace(hash, words.size());
+	}
+	OrderAutoPrecookComputeModules(compute_modules, code_word_counts);
+
 	const auto compute_path = state.auto_precook_dir / (state.auto_precook_stem + ".compute.kpm");
 	const uint64_t packaged_modules   = packaged.modules.size();
 	const uint64_t packaged_pipelines = packaged.pipelines.size();

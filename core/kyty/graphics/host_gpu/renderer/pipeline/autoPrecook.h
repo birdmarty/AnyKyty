@@ -9,6 +9,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -65,6 +66,10 @@ void ExtractComputeRecipesFromBytes(std::span<const uint8_t> data, std::vector<E
 bool WriteAtomicBytes(const std::filesystem::path& path, std::span<const uint8_t> bytes);
 bool WriteManifestAtomic(const std::filesystem::path& path, const PipelineManifest& manifest);
 bool WriteComputeManifestAtomic(const std::filesystem::path& path, const std::vector<ManifestModule>& modules);
+
+void OrderAutoPrecookComputeModules(std::vector<ManifestModule>&                   modules,
+                                    const std::unordered_map<uint64_t, size_t>&  code_words,
+                                    const std::unordered_map<uint64_t, uint8_t>& archive_tiers = {});
 
 }
 

@@ -627,6 +627,81 @@ void TestStoreWriterCheckpoint(const fs::path& dir) {
 	Check(fs::exists(idx_path), "final index exists after Finish");
 }
 
+ManifestModule MakeComputeModuleForOrder(uint64_t code_hash, uint32_t tx, uint32_t ty, uint32_t tz, uint32_t lds,
+                                         uint32_t user_data_count = 4) {
+	ManifestModule mod;
+	mod.stage           = ShaderType::Compute;
+	mod.code_hash       = code_hash;
+	mod.user_data_count = user_data_count;
+	ShaderComputeInputInfo input {};
+	input.threads_num[0]  = tx;
+	input.threads_num[1]  = ty;
+	input.threads_num[2]  = tz;
+	input.lds_size_dwords = lds;
+	mod.input             = input;
+	return mod;
+}
+
+void TestComputePriorityOrdering() {
+	std::vector<ManifestModule> skewed {
+	    MakeComputeModuleForOrder(0x10ull, 64, 1, 1, 128),
+	    MakeComputeModuleForOrder(0x11ull, 64, 1, 1, 128),
+	    MakeComputeModuleForOrder(0x12ull, 64, 1, 1, 128),
+	    MakeComputeModuleForOrder(0x13ull, 64, 1, 1, 128),
+	    MakeComputeModuleForOrder(0x14ull, 64, 1, 1, 128),
+	    MakeComputeModuleForOrder(0x20ull, 8, 8, 1, 0),
+	    MakeComputeModuleForOrder(0x21ull, 8, 8, 1, 256),
+	    MakeComputeModuleForOrder(0x30ull, 64, 1, 1, 128),
+	};
+	std::unordered_map<uint64_t, size_t> skewed_words {
+	    {0x10ull, 900}, {0x11ull, 700}, {0x12ull, 800}, {0x13ull, 1200},
+	    {0x14ull, 600}, {0x20ull, 1500}, {0x21ull, 1100}, {0x30ull, 300},
+	};
+	OrderAutoPrecookComputeModules(skewed, skewed_words);
+	const std::vector<uint64_t> expected_skewed {0x30ull, 0x21ull, 0x20ull, 0x14ull, 0x11ull, 0x12ull, 0x10ull, 0x13ull};
+	Check(skewed.size() == expected_skewed.size(), "priority order preserved skewed module count");
+	for (size_t i = 0; i < expected_skewed.size(); ++i) {
+		Check(skewed[i].code_hash == expected_skewed[i],
+		      "skewed corpus must order <=512 first, then minority shapes, then dominant >50% shape by word count");
+	}
+
+	std::vector<ManifestModule> balanced {
+	    MakeComputeModuleForOrder(0x42ull, 64, 1, 1, 128),
+	    MakeComputeModuleForOrder(0x41ull, 64, 1, 1, 128),
+	    MakeComputeModuleForOrder(0x43ull, 8, 8, 1, 0),
+	    MakeComputeModuleForOrder(0x44ull, 16, 16, 1, 512),
+	};
+	std::unordered_map<uint64_t, size_t> balanced_words {
+	    {0x41ull, 900}, {0x42ull, 900}, {0x43ull, 700}, {0x44ull, 1200},
+	};
+	OrderAutoPrecookComputeModules(balanced, balanced_words);
+	const std::vector<uint64_t> expected_balanced {0x43ull, 0x41ull, 0x42ull, 0x44ull};
+	for (size_t i = 0; i < expected_balanced.size(); ++i) {
+		Check(balanced[i].code_hash == expected_balanced[i],
+		      "balanced corpus with no >50% shape must sort purely by ascending words then code_hash");
+	}
+
+	std::vector<ManifestModule> archived {
+	    MakeComputeModuleForOrder(0x50ull, 64, 1, 1, 128),
+	    MakeComputeModuleForOrder(0x51ull, 64, 1, 1, 128),
+	    MakeComputeModuleForOrder(0x52ull, 64, 1, 1, 128),
+	    MakeComputeModuleForOrder(0x53ull, 64, 1, 1, 128),
+	    MakeComputeModuleForOrder(0x54ull, 64, 1, 1, 128),
+	};
+	std::unordered_map<uint64_t, size_t> archived_words {
+	    {0x50ull, 100}, {0x51ull, 900}, {0x52ull, 1200}, {0x53ull, 300}, {0x54ull, 800},
+	};
+	std::unordered_map<uint64_t, uint8_t> archive_tiers {
+	    {0x50ull, 3u}, {0x51ull, 1u}, {0x52ull, 0u}, {0x53ull, 0u},
+	};
+	OrderAutoPrecookComputeModules(archived, archived_words, archive_tiers);
+	const std::vector<uint64_t> expected_archived {0x53ull, 0x52ull, 0x51ull, 0x50ull, 0x54ull};
+	for (size_t i = 0; i < expected_archived.size(); ++i) {
+		Check(archived[i].code_hash == expected_archived[i],
+		      "archive tier must sort ahead of size tier while preserving size ordering within each tier");
+	}
+}
+
 }
 
 extern "C" int RunKytyAutoPrecookTest() {
@@ -642,6 +717,7 @@ extern "C" int RunKytyAutoPrecookTest() {
 	TestSpecializationAdaptation();
 	TestStoreSelectionAndPruning(temp);
 	TestStoreWriterCheckpoint(temp);
+	TestComputePriorityOrdering();
 
 	fs::remove_all(temp, ec);
 	Config::Shutdown();

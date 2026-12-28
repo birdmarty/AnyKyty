@@ -435,4 +435,73 @@ bool WriteComputeManifestAtomic(const std::filesystem::path& path, const std::ve
 	return WriteManifestAtomic(path, manifest);
 }
 
+void OrderAutoPrecookComputeModules(std::vector<ManifestModule>&                   modules,
+                                    const std::unordered_map<uint64_t, size_t>&  code_words,
+                                    const std::unordered_map<uint64_t, uint8_t>& archive_tiers) {
+	if (modules.size() < 2u) {
+		return;
+	}
+	constexpr size_t SmallWords = 512u;
+	struct ShapeKey {
+		uint32_t tx  = 0;
+		uint32_t ty  = 0;
+		uint32_t tz  = 0;
+		uint32_t lds = 0;
+
+		bool operator==(const ShapeKey&) const = default;
+	};
+	struct ShapeHash {
+		size_t operator()(const ShapeKey& key) const noexcept {
+			return static_cast<size_t>(XXH3_64bits(&key, sizeof(key)));
+		}
+	};
+	const auto shape_of = [](const ManifestModule& mod) -> std::optional<ShapeKey> {
+		if (mod.stage != ShaderType::Compute) {
+			return std::nullopt;
+		}
+		const auto* compute = std::get_if<ShaderComputeInputInfo>(&mod.input);
+		if (compute == nullptr) {
+			return std::nullopt;
+		}
+		return ShapeKey {
+		    .tx  = compute->threads_num[0],
+		    .ty  = compute->threads_num[1],
+		    .tz  = compute->threads_num[2],
+		    .lds = compute->lds_size_dwords,
+		};
+	};
+	std::unordered_map<ShapeKey, size_t, ShapeHash> shape_counts;
+	size_t                                          compute_count = 0;
+	for (const auto& mod: modules) {
+		if (const auto shape = shape_of(mod)) {
+			++shape_counts[*shape];
+			++compute_count;
+		}
+	}
+	std::optional<ShapeKey> dominant;
+	for (const auto& [shape, count]: shape_counts) {
+		if (count * 2u > compute_count) {
+			dominant = shape;
+			break;
+		}
+	}
+	const auto sort_key = [&](const ManifestModule& mod) {
+		const auto    archive_found = archive_tiers.find(mod.code_hash);
+		const uint8_t archive_tier  = archive_found != archive_tiers.end() ? archive_found->second : uint8_t {255u};
+		const auto    found         = code_words.find(mod.code_hash);
+		const size_t  words         = found != code_words.end() ? found->second : std::numeric_limits<size_t>::max();
+		const auto    shape         = shape_of(mod);
+		const uint8_t tier =
+		    words <= SmallWords ? uint8_t {0}
+		                        : ((dominant.has_value() && shape.has_value() && *shape == *dominant) ? uint8_t {2}
+		                                                                                              : uint8_t {1});
+		const ShapeKey s = shape.value_or(ShapeKey {});
+		return std::tuple {archive_tier, tier, words, mod.code_hash, s.tx, s.ty, s.tz, s.lds, mod.user_data_count,
+		                   mod.push_data_cursor};
+	};
+	std::ranges::stable_sort(modules, [&](const ManifestModule& lhs, const ManifestModule& rhs) {
+		return sort_key(lhs) < sort_key(rhs);
+	});
+}
+
 }
