@@ -12,6 +12,8 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.h"
+#include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shader.h"
 
 #include <xxhash.h>
@@ -25,6 +27,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -65,6 +68,74 @@ struct PipelineCacheTestAccess {
 		cache.UnlockPrograms();
 		return ok;
 	}
+
+	template <typename CallbackFn>
+	static bool TestUnmaterializedRaceRetry(PipelineCache& cache, uint64_t hash,
+	                                        std::span<const uint32_t> code,
+	                                        const ShaderVertexInputInfo& info,
+	                                        std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan> race_generic_plan,
+	                                        std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan> exact_plan,
+	                                        std::span<const uint32_t> user_data,
+	                                        CallbackFn&& set_callback,
+	                                        bool& hook_fired) KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		ShaderParams params {};
+		params.hash            = hash;
+		params.code            = code;
+		params.user_data_count = static_cast<uint32_t>(user_data.size());
+		std::copy_n(user_data.begin(), std::min(user_data.size(), params.user_data.size()),
+		            params.user_data.begin());
+
+		PipelineCache::ProgramKey exact_key {};
+		SetShaderLookupKey(exact_key, params, info, false, {});
+		PipelineCache::ProgramKey generic_key {};
+		SetShaderLookupKey(generic_key, params, info, false, {.generic_graphics = true});
+
+		PipelineCache::Program generic_program;
+		generic_program.resource_plan = std::move(race_generic_plan);
+		ShaderModule module;
+		module.id                             = 0x91a70001ull;
+		module.info.stage                     = ShaderType::Vertex;
+		module.info.shader_hash               = hash;
+		module.info.bindings.generic_graphics = true;
+		if (race_generic_plan != nullptr) {
+			module.specialization.buffers.resize(race_generic_plan->info.buffers.size());
+			module.specialization.images.resize(race_generic_plan->info.images.size());
+			module.specialization.samplers.resize(race_generic_plan->info.samplers.size());
+		}
+		generic_program.modules.push_back(std::move(module));
+
+		cache.LockPrograms();
+		auto [it, inserted] = cache.m_program_cache.emplace(generic_key, std::move(generic_program));
+		cache.m_has_generic_graphics.store(true, std::memory_order_relaxed);
+		const auto cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(generic_key.stage);
+		if (inserted && it->second.GenericModule(cursor) != nullptr) {
+			cache.m_generic_graphics_stages.insert({generic_key.stage, generic_key.hash});
+		}
+		cache.UnlockPrograms();
+
+		hook_fired = false;
+		set_callback([&]() KYTY_NO_THREAD_SAFETY_ANALYSIS {
+			if (hook_fired) return;
+			hook_fired = true;
+			cache.LockPrograms();
+			PipelineCache::Program race_exact;
+			race_exact.resource_plan = exact_plan;
+			cache.m_program_cache.emplace(exact_key, std::move(race_exact));
+			cache.UnlockPrograms();
+		});
+		const bool previous = PipelineCache::SetExecuteUnlockedForTest(true);
+		cache.LockPrograms();
+		uint32_t push_cursor = cursor;
+		ShaderVertexInputInfo mutable_info = info;
+		const auto* result = cache.GetProgram(params, mutable_info, push_cursor, GraphicsProgramMode::PreferExact);
+		const auto found = cache.m_program_cache.find(exact_key);
+		const bool materialized = found != cache.m_program_cache.end() &&
+		                          found->second.resources.user_data.size() == user_data.size();
+		cache.UnlockPrograms();
+		(void)PipelineCache::SetExecuteUnlockedForTest(previous);
+		set_callback(nullptr);
+		return hook_fired && result != nullptr && materialized;
+	}
 };
 
 }
@@ -91,6 +162,19 @@ void Require(bool ok, const std::string& label) {
 
 struct NoImageHeap final: ShaderRecompiler::IR::ImageHeapSource {
 	bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest&, ShaderRecompiler::IR::ImageHeapView&) override {
+		return false;
+	}
+};
+
+struct CallbackImageHeap final: ShaderRecompiler::IR::ImageHeapSource {
+	mutable std::function<void()> on_read;
+
+	bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest&, ShaderRecompiler::IR::ImageHeapView&) override {
+		return false;
+	}
+
+	bool ReadFallback(uint64_t, std::span<uint32_t>) const override {
+		if (on_read) on_read();
 		return false;
 	}
 };
@@ -418,6 +502,77 @@ void RunTests(GraphicContext& graphics) {
 		Check(!PipelineCacheTestAccess::HasComputeProgram(cache, big_hash),
 		      "larger FIFO entry is deferred past budget after smaller shader compiles");
 		Check(st.skipped_budget >= 1u, "deferred larger entry is counted in skipped_budget");
+	}
+
+	{
+		namespace Recompiler = Libs::Graphics::ShaderRecompiler;
+		namespace IR         = Recompiler::IR;
+		std::error_code ec;
+		fs::remove_all("_PipelineCache", ec);
+		CallbackImageHeap race_heap;
+		PipelineCache     cache(graphics, &race_heap, {}, true, 2, 2);
+
+		alignas(4096) std::array<uint32_t, 0x400> srt_mem {};
+		alignas(4096) std::array<uint32_t, 0x400> out_mem {};
+		srt_mem[0x100u / 4u] = 0x12u;
+		srt_mem[0x200u / 4u] = 2u;
+		const uint64_t srt_addr = reinterpret_cast<uintptr_t>(srt_mem.data());
+		const uint64_t out_addr = reinterpret_cast<uintptr_t>(out_mem.data());
+		std::array<uint32_t, 16> ud {};
+		ud[0] = static_cast<uint32_t>(srt_addr);
+		ud[1] = static_cast<uint32_t>(srt_addr >> 32u);
+		ud[4] = static_cast<uint32_t>(out_addr);
+		ud[5] = static_cast<uint32_t>((out_addr >> 32u) & 0xffffu);
+		ud[6] = 64u * 16u;
+		ud[7] = 0xfacu | (20u << 12u) | (1u << 24u) | (3u << 28u);
+
+		const std::vector<uint32_t> table_cs {
+		    0xf4000080u, 0xfa000200u, 0xbf8cc07fu,
+		    0xf4080600u, 0xfa000100u, 0x7e080d00u, 0x060808f0u, 0x100808ffu, 0x3c800000u, 0x7e0a02f0u, 0x340c0084u,
+		    0x7e100280u, 0x7e120280u, 0x7e140280u, 0x7e160280u, 0xbe830380u, 0xbf0a0203u, 0xbf84000du, 0x8f248503u,
+		    0xf40c0200u, 0x48000000u, 0xbf8cc07fu, 0xf09c0f08u, 0x00c20004u, 0xbf8c3f70u, 0x3a100108u, 0x3a120309u,
+		    0x3a14050au, 0x3a16070bu, 0x80038103u, 0xbf82fff1u, 0xe0781000u, 0x80010806u, 0xbf810000u,
+		};
+		ShaderComputeInputInfo table_info {};
+		table_info.wave_size          = 64u;
+		table_info.host_subgroup_size = 64u;
+		table_info.threads_num[0]     = 64u;
+		table_info.threads_num[1]     = 1u;
+		table_info.threads_num[2]     = 1u;
+		table_info.thread_ids_num     = 1u;
+		Recompiler::CompileOptions table_opts;
+		table_opts.stage              = ShaderType::Compute;
+		table_opts.wave_size          = 64u;
+		table_opts.host_subgroup_size = 64u;
+		table_opts.shader_hash        = 0x7ace1234ull;
+		table_opts.dump_ir            = false;
+		table_opts.user_data          = std::vector<uint32_t>(ud.begin(), ud.end());
+		table_opts.input_info.compute = &table_info;
+		const auto table_src          = Recompiler::PrepareShaderSource(table_cs, table_opts);
+		auto       table_translated   = Recompiler::TranslateProgram(table_src.decoded, table_opts);
+		auto       race_plan          = std::make_shared<IR::ResourcePlan>(IR::ExtractResourcePlan(table_translated.program));
+
+		ShaderVertexInputInfo vs_info {};
+		vs_info.logical_stage = ShaderType::Vertex;
+		vs_info.wave_size     = 64u;
+		Recompiler::CompileOptions opts;
+		opts.stage              = ShaderType::Vertex;
+		opts.wave_size          = 64u;
+		opts.host_subgroup_size = 64u;
+		opts.shader_hash        = 0x7ace1234ull;
+		opts.dump_ir            = false;
+		opts.user_data          = std::vector<uint32_t>(ud.begin(), ud.end());
+		opts.input_info.vertex  = &vs_info;
+		const auto source       = Recompiler::PrepareShaderSource(vs1.code, opts);
+		auto       translated   = Recompiler::TranslateProgram(source.decoded, opts);
+		auto       exact_plan   = std::make_shared<IR::ResourcePlan>(IR::ExtractResourcePlan(translated.program));
+
+		bool hook_fired = false;
+		const bool ok = PipelineCacheTestAccess::TestUnmaterializedRaceRetry(
+		    cache, 0x7ace1234ull, vs1.code, vs_info, race_plan, exact_plan, ud,
+		    [&](std::function<void()> fn) { race_heap.on_read = std::move(fn); }, hook_fired);
+		Check(hook_fired, "unmaterialized cache entry race hook executed");
+		Check(ok, "GetProgram retries and materializes cache entry inserted while unlocked");
 	}
 }
 
