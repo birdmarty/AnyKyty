@@ -3,6 +3,7 @@
 #include "common/frameProfile.h"
 #if defined(ANYPS5_KYTY)
 #include "common/logging/log.h"
+#include "common/stringUtils.h"
 #endif
 #include "common/profiler.h"
 #include "gpu_blit_shaders/gpu_mesh_indirect_spv.h"
@@ -51,6 +52,13 @@
 #include <zstd.h>
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <process.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #else
 #include <unistd.h>
 #endif
@@ -334,6 +342,12 @@ ComputeBinaryKey ComputeBinaryDeviceKey(const GraphicContext& graphics) {
 	std::memcpy(key.bytes.data(), ids, sizeof(ids));
 	std::memcpy(key.bytes.data() + sizeof(ids), properties.pipelineCacheUUID.data(), VK_UUID_SIZE);
 	return key;
+}
+
+bool SameDriverDeviceKey(const ComputeBinaryKey& left, const ComputeBinaryKey& right) {
+	constexpr size_t DriverPrefixBytes = sizeof(uint32_t) * 4u;
+	return left.size == VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR && right.size == VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR &&
+	       std::memcmp(left.bytes.data(), right.bytes.data(), DriverPrefixBytes) == 0;
 }
 
 ComputeBinaryKey ComputeBinaryKeyOf(const vk::PipelineBinaryKeyKHR& key) {
@@ -931,6 +945,8 @@ std::filesystem::path BinaryCachePath(const std::filesystem::path& path) {
 #endif
 }
 
+void NoteOwnComputeBinaryDirWrite(const std::filesystem::path& directory);
+
 bool ReplaceComputeBinaryFile(const std::filesystem::path& path, std::span<const std::span<const uint8_t>> parts) {
 	std::error_code error;
 	std::filesystem::create_directories(path.parent_path(), error);
@@ -956,6 +972,8 @@ bool ReplaceComputeBinaryFile(const std::filesystem::path& path, std::span<const
 	}
 	if (!written) {
 		std::filesystem::remove(temporary, error);
+	} else {
+		NoteOwnComputeBinaryDirWrite(path.parent_path());
 	}
 	return written;
 }
@@ -1006,6 +1024,9 @@ bool PersistReconciledBinary(const std::filesystem::path& path, const ComputeBin
 	return ReplaceComputeBinaryFile(path, parts);
 }
 
+std::vector<ComputeBinaryKey> SiblingDeviceKeys(const std::filesystem::path& directory,
+                                                const ComputeBinaryKey&      expected);
+
 void SeedDriverDictionaryIfNeeded(const GraphicContext& graphics, const ComputeBinaryKey& expected_device) {
 	if (graphics.driver_id != vk::DriverId::eNvidiaProprietary || graphics.compute_pipeline_binary_directory.empty()) {
 		return;
@@ -1021,53 +1042,64 @@ void SeedDriverDictionaryIfNeeded(const GraphicContext& graphics, const ComputeB
 			return;
 		}
 	}
-	const auto      dir = BinaryCachePath(graphics.compute_pipeline_binary_directory);
-	const auto      prefix = fmt::format("{:016x}-", expected_device.Hash());
-	std::error_code error;
-	size_t          inspected = 0;
-	for (std::filesystem::directory_iterator entry(dir, error), end; !error && entry != end && inspected < 32;
-	     entry.increment(error)) {
-		const auto& file_path = entry->path();
-		if (file_path.extension() != ".bin") continue;
-		const auto filename = file_path.filename().string();
-		if (!filename.starts_with(prefix)) continue;
-		++inspected;
-		std::ifstream file(file_path, std::ios::binary | std::ios::ate);
-		if (!file) continue;
-		const auto end_pos = static_cast<uint64_t>(file.tellg());
-		if (end_pos < sizeof(ComputeBinaryHeader) || end_pos > MaxComputeBinaryFile) continue;
-		ComputeBinaryHeader header;
-		file.seekg(0);
-		if (!file.read(reinterpret_cast<char*>(&header), sizeof(header)) || header.magic != ComputeBinaryIndexMagic ||
-		    header.device != expected_device || header.count == 0 || header.count > MaxComputeBinaryCount ||
-		    end_pos != sizeof(header) + header.count * sizeof(ComputeBinaryRecord)) {
-			continue;
-		}
-		std::vector<ComputeBinaryRecord> records(header.count);
-		if (!file.read(reinterpret_cast<char*>(records.data()),
-		               static_cast<std::streamsize>(records.size() * sizeof(ComputeBinaryRecord)))) {
-			continue;
-		}
-		for (const auto& record: records) {
-			if (!IsDriverDictionary(record.key) || record.size == 0 || record.size > MaxComputeBinaryBytes) continue;
-			std::vector<uint8_t> blob;
-			BinaryLookup         ignored;
-			if (!ReadComputeBinaryRecord(ComputeBinaryRecordPath(file_path, header.device, record.checksum), record,
-			                             blob, ignored)) {
+	const auto dir      = BinaryCachePath(graphics.compute_pipeline_binary_directory);
+	const auto try_seed = [&](const ComputeBinaryKey& device_key) {
+		const auto      prefix = fmt::format("{:016x}-", device_key.Hash());
+		std::error_code error;
+		size_t          inspected = 0;
+		for (std::filesystem::directory_iterator entry(dir, error), end; !error && entry != end && inspected < 32;
+		     entry.increment(error)) {
+			const auto& file_path = entry->path();
+			if (file_path.extension() != ".bin") continue;
+			const auto filename = file_path.filename().string();
+			if (!filename.starts_with(prefix)) continue;
+			++inspected;
+			std::ifstream file(file_path, std::ios::binary | std::ios::ate);
+			if (!file) continue;
+			const auto end_pos = static_cast<uint64_t>(file.tellg());
+			if (end_pos < sizeof(ComputeBinaryHeader) || end_pos > MaxComputeBinaryFile) continue;
+			ComputeBinaryHeader header;
+			file.seekg(0);
+			if (!file.read(reinterpret_cast<char*>(&header), sizeof(header)) || header.magic != ComputeBinaryIndexMagic ||
+			    header.device != device_key || header.count == 0 || header.count > MaxComputeBinaryCount ||
+			    end_pos != sizeof(header) + header.count * sizeof(ComputeBinaryRecord)) {
 				continue;
 			}
-			if (ZSTD_getDictID_fromDict(blob.data(), blob.size()) == 0) continue;
-			vk::PipelineBinaryKeyKHR key {};
-			key.keySize = record.key.size;
-			std::memcpy(key.key.data(), record.key.bytes.data(), record.key.size);
-			const vk::PipelineBinaryDataKHR        data {.dataSize = blob.size(), .pData = blob.data()};
-			const vk::PipelineBinaryKeysAndDataKHR keys_and_data {
-			    .binaryCount = 1, .pPipelineBinaryKeys = &key, .pPipelineBinaryData = &data};
-			const vk::PipelineBinaryCreateInfoKHR create {.pKeysAndDataInfo = &keys_and_data};
-			ComputeBinaryHandles                  handles(graphics.device, 1);
-			vk::PipelineBinaryHandlesInfoKHR      created {
-			         .pipelineBinaryCount = 1, .pPipelineBinaries = handles.handles.data()};
-			static_cast<void>(graphics.device.createPipelineBinariesKHR(&create, nullptr, &created));
+			std::vector<ComputeBinaryRecord> records(header.count);
+			if (!file.read(reinterpret_cast<char*>(records.data()),
+			               static_cast<std::streamsize>(records.size() * sizeof(ComputeBinaryRecord)))) {
+				continue;
+			}
+			for (const auto& record: records) {
+				if (!IsDriverDictionary(record.key) || record.size == 0 || record.size > MaxComputeBinaryBytes) continue;
+				std::vector<uint8_t> blob;
+				BinaryLookup         ignored;
+				if (!ReadComputeBinaryRecord(ComputeBinaryRecordPath(file_path, header.device, record.checksum), record,
+				                             blob, ignored)) {
+					continue;
+				}
+				if (ZSTD_getDictID_fromDict(blob.data(), blob.size()) == 0) continue;
+				vk::PipelineBinaryKeyKHR key {};
+				key.keySize = record.key.size;
+				std::memcpy(key.key.data(), record.key.bytes.data(), record.key.size);
+				const vk::PipelineBinaryDataKHR        data {.dataSize = blob.size(), .pData = blob.data()};
+				const vk::PipelineBinaryKeysAndDataKHR keys_and_data {
+				    .binaryCount = 1, .pPipelineBinaryKeys = &key, .pPipelineBinaryData = &data};
+				const vk::PipelineBinaryCreateInfoKHR create {.pKeysAndDataInfo = &keys_and_data};
+				ComputeBinaryHandles                  handles(graphics.device, 1);
+				vk::PipelineBinaryHandlesInfoKHR      created {
+				         .pipelineBinaryCount = 1, .pPipelineBinaries = handles.handles.data()};
+				static_cast<void>(graphics.device.createPipelineBinariesKHR(&create, nullptr, &created));
+				return true;
+			}
+		}
+		return false;
+	};
+	if (try_seed(expected_device)) {
+		return;
+	}
+	for (const auto& sibling: SiblingDeviceKeys(dir, expected_device)) {
+		if (try_seed(sibling)) {
 			return;
 		}
 	}
@@ -1155,6 +1187,186 @@ bool PipelineBinaryOnDisk(const std::filesystem::path& path, const ComputeBinary
 	return total == end;
 }
 
+std::optional<uint64_t> DirectoryWriteStamp(const std::filesystem::path& directory) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	WIN32_FILE_ATTRIBUTE_DATA info {};
+	if (!GetFileAttributesExW(directory.c_str(), GetFileExInfoStandard, &info)) {
+		return std::nullopt;
+	}
+	return (static_cast<uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32u) |
+	       static_cast<uint64_t>(info.ftLastWriteTime.dwLowDateTime);
+#else
+	std::error_code ec;
+	const auto      mtime = std::filesystem::last_write_time(directory, ec);
+	if (ec) {
+		return std::nullopt;
+	}
+	return static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(mtime.time_since_epoch()).count());
+#endif
+}
+
+struct SiblingDeviceCache {
+	struct Entry {
+		std::string                   dir_key;
+		uint64_t                      stamp = 0;
+		std::vector<ComputeBinaryKey> keys;
+	};
+	std::mutex                             mutex;
+	std::mutex                             scan_mutex;
+	std::unordered_map<std::string, Entry> entries;
+};
+
+SiblingDeviceCache& SiblingDevices() {
+	static SiblingDeviceCache cache;
+	return cache;
+}
+
+std::string SiblingDirKey(const std::filesystem::path& directory) {
+	return Common::PathToString(directory.lexically_normal());
+}
+
+void NoteOwnComputeBinaryDirWrite(const std::filesystem::path& directory) {
+	if (directory.empty()) return;
+	const auto        stamp   = DirectoryWriteStamp(directory);
+	const std::string dir_key = SiblingDirKey(directory);
+	auto&             cache   = SiblingDevices();
+	std::lock_guard   lock(cache.mutex);
+	for (auto it = cache.entries.begin(); it != cache.entries.end();) {
+		if (it->second.dir_key != dir_key) {
+			++it;
+			continue;
+		}
+		if (it->second.keys.empty()) {
+			it = cache.entries.erase(it);
+			continue;
+		}
+		if (stamp) {
+			it->second.stamp = *stamp;
+		}
+		++it;
+	}
+}
+
+std::vector<ComputeBinaryKey> SiblingDeviceKeys(const std::filesystem::path& directory,
+                                                const ComputeBinaryKey&      expected) {
+	constexpr size_t  NegativeCacheMinEntries = 64u;
+	const auto        dir_stamp = DirectoryWriteStamp(directory);
+	const std::string dir_key   = SiblingDirKey(directory);
+	const std::string cache_key = fmt::format("{}#{:016x}", dir_key, expected.Hash());
+	auto&             cache     = SiblingDevices();
+	const auto        try_cached = [&](const std::optional<uint64_t>& stamp) -> std::optional<std::vector<ComputeBinaryKey>> {
+		std::lock_guard lock(cache.mutex);
+		if (const auto found = cache.entries.find(cache_key);
+		    found != cache.entries.end() &&
+		    (!found->second.keys.empty() || (stamp && found->second.stamp == *stamp))) {
+			return found->second.keys;
+		}
+		return std::nullopt;
+	};
+	if (const auto hit = try_cached(dir_stamp)) {
+		return *hit;
+	}
+	std::lock_guard scan_lock(cache.scan_mutex);
+	const auto      fresh_stamp = DirectoryWriteStamp(directory);
+	if (const auto hit = try_cached(fresh_stamp)) {
+		return *hit;
+	}
+	const std::string               expected_prefix = fmt::format("{:016x}-", expected.Hash());
+	std::unordered_set<std::string> seen_prefixes;
+	std::vector<ComputeBinaryKey>   siblings;
+	size_t                          scanned_entries = 0;
+	std::error_code                 error;
+	for (std::filesystem::directory_iterator entry(directory, error), end; !error && entry != end;
+	     entry.increment(error)) {
+		++scanned_entries;
+		const auto name = Common::PathToString(entry->path().filename());
+		if (name.size() != 37 || !name.ends_with(".bin") || name[16] != '-') continue;
+		const std::string prefix = name.substr(0, 17);
+		if (prefix == expected_prefix || !seen_prefixes.insert(prefix).second) continue;
+		std::ifstream file(entry->path(), std::ios::binary);
+		if (!file) continue;
+		ComputeBinaryHeader header;
+		if (!file.read(reinterpret_cast<char*>(&header), sizeof(header))) continue;
+		if (!KnownComputeBinaryMagic(header) || !header.device.Valid()) continue;
+		if (SameDriverDeviceKey(header.device, expected) && header.device != expected) {
+			siblings.push_back(header.device);
+		}
+	}
+	const auto after_stamp = DirectoryWriteStamp(directory);
+	if (!siblings.empty() || (after_stamp && scanned_entries >= NegativeCacheMinEntries)) {
+		std::lock_guard lock(cache.mutex);
+		cache.entries[cache_key] = {.dir_key = dir_key, .stamp = after_stamp.value_or(0), .keys = siblings};
+	}
+	return siblings;
+}
+
+bool PromoteSiblingComputeBinary(const std::filesystem::path& sibling_path,
+                                 const std::filesystem::path& target_path,
+                                 const ComputeBinaryHeader&   target_header) {
+	std::ifstream file(sibling_path, std::ios::binary | std::ios::ate);
+	if (!file) return false;
+	const auto end = file.tellg();
+	if (end < static_cast<std::streamoff>(sizeof(ComputeBinaryHeader)) ||
+	    end > static_cast<std::streamoff>(MaxComputeBinaryFile)) {
+		return false;
+	}
+	std::vector<uint8_t> bytes(static_cast<size_t>(end));
+	file.seekg(0);
+	if (!file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
+		return false;
+	}
+	file.close();
+	ComputeBinaryHeader header;
+	std::memcpy(&header, bytes.data(), sizeof(header));
+	if (!KnownComputeBinaryMagic(header) || header.pipeline != target_header.pipeline ||
+	    header.count > MaxComputeBinaryCount) {
+		return false;
+	}
+	const size_t records_bytes = static_cast<size_t>(header.count) * sizeof(ComputeBinaryRecord);
+	if (bytes.size() - sizeof(header) < records_bytes) return false;
+	const bool shared = header.magic == ComputeBinaryIndexMagic;
+	if (shared) {
+		if (bytes.size() != sizeof(header) + records_bytes) return false;
+		std::vector<ComputeBinaryRecord> records(header.count);
+		if (header.count != 0) {
+			std::memcpy(records.data(), bytes.data() + sizeof(header), records_bytes);
+		}
+		for (const auto& record: records) {
+			const auto src = ComputeBinaryRecordPath(sibling_path, header.device, record.checksum);
+			const auto dst = ComputeBinaryRecordPath(target_path, target_header.device, record.checksum);
+			std::error_code ec;
+			if (!std::filesystem::exists(dst, ec) || ec) {
+				ec.clear();
+				std::filesystem::create_hard_link(src, dst, ec);
+				std::error_code exists_ec;
+				if (ec && (!std::filesystem::exists(dst, exists_ec) || exists_ec)) {
+					std::ifstream rec_in(src, std::ios::binary | std::ios::ate);
+					if (!rec_in) return false;
+					const auto rec_end = rec_in.tellg();
+					if (rec_end <= 0 || rec_end > static_cast<std::streamoff>(MaxComputeBinaryBytes)) {
+						return false;
+					}
+					std::vector<uint8_t> rec_bytes(static_cast<size_t>(rec_end));
+					rec_in.seekg(0);
+					if (!rec_in.read(reinterpret_cast<char*>(rec_bytes.data()),
+					                 static_cast<std::streamsize>(rec_bytes.size()))) {
+						return false;
+					}
+					rec_in.close();
+					if (!WriteComputeBinaryRecord(dst, rec_bytes)) {
+						return false;
+					}
+				}
+			}
+		}
+	}
+	header.device = target_header.device;
+	std::memcpy(bytes.data(), &header, sizeof(header));
+	const std::span<const uint8_t> parts[] {bytes};
+	return ReplaceComputeBinaryFile(target_path, parts);
+}
+
 template <class CreateInfo>
 std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphics, CreateInfo info,
                                                   ComputePipelineCacheMode cache_mode, vk::Pipeline& pipeline,
@@ -1175,7 +1387,21 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	                                  fmt::format("{:016x}-{:016x}.bin", header.device.Hash(), header.pipeline.Hash()));
 	if (cache_mode == ComputePipelineCacheMode::Probe) {
 		mode = "probe";
-		return PipelineBinaryOnDisk(path, header, allow_empty) ? std::optional(vk::Result::eSuccess) : std::nullopt;
+		if (PipelineBinaryOnDisk(path, header, allow_empty)) {
+			return std::optional(vk::Result::eSuccess);
+		}
+		if (graphics.driver_id == vk::DriverId::eNvidiaProprietary) {
+			const auto dir = BinaryCachePath(graphics.compute_pipeline_binary_directory);
+			for (const auto& sibling: SiblingDeviceKeys(dir, header.device)) {
+				const auto sibling_path = BinaryCachePath(
+				    dir / fmt::format("{:016x}-{:016x}.bin", sibling.Hash(), header.pipeline.Hash()));
+				const ComputeBinaryHeader sibling_expected {.device = sibling, .pipeline = header.pipeline};
+				if (PipelineBinaryOnDisk(sibling_path, sibling_expected, allow_empty)) {
+					return std::optional(vk::Result::eSuccess);
+				}
+			}
+		}
+		return std::nullopt;
 	}
 	std::optional<BinaryCaptureGate<256>::CaptureLease> capture_lease;
 	uint64_t                                            generation       = 0;
@@ -1216,6 +1442,34 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 			mode                    = "binary";
 			ShaderTls().pipeline_binary_saved = *restored == vk::Result::eSuccess;
 			return restored;
+		}
+		if (std::string_view(lookup.reason) == "absent" &&
+		    graphics.driver_id == vk::DriverId::eNvidiaProprietary) {
+			const auto dir = BinaryCachePath(graphics.compute_pipeline_binary_directory);
+			for (const auto& sibling: SiblingDeviceKeys(dir, header.device)) {
+				const auto sibling_path = BinaryCachePath(
+				    dir / fmt::format("{:016x}-{:016x}.bin", sibling.Hash(), header.pipeline.Hash()));
+				const ComputeBinaryHeader sibling_expected {.device = sibling, .pipeline = header.pipeline};
+				BinaryLookup              sibling_lookup {};
+				const auto                sibling_restored =
+				    RestorePipelineBinary(device, sibling_path, sibling_expected, info, pipeline, sibling_lookup,
+				                          allow_empty, true);
+				if (sibling_restored && *sibling_restored == vk::Result::eSuccess) {
+					const bool promoted = PromoteSiblingComputeBinary(sibling_path, path, header);
+					if (capture_lease && promoted) capture_lease->Finish(true);
+					static std::atomic_flag logged;
+					if (!logged.test_and_set(std::memory_order_relaxed)) {
+						Log::WriteToConsoleAndLog(fmt::format(
+						    "[kyty-pipeline-binary] reused sibling NVIDIA device key {:016x} -> {:016x} "
+						    "(promoted={})\n",
+						    sibling.Hash(), header.device.Hash(), promoted ? 1 : 0));
+					}
+					last.pending_known_miss           = false;
+					mode                              = "binary";
+					ShaderTls().pipeline_binary_saved = promoted;
+					return sibling_restored;
+				}
+			}
 		}
 		if (std::string_view(lookup.reason) != "absent") {
 			LogBinaryRefused(kind, name, path, lookup);

@@ -9,6 +9,7 @@
 #include "graphics/presentation/window.h"
 
 #include <spirv-tools/libspirv.hpp>
+#include <xxhash.h>
 #include <zstd.h>
 
 #include <array>
@@ -399,6 +400,132 @@ void RefusedFile(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderM
 	Destroy(graphics, pipeline);
 	Check(Restore(graphics, pipeline, module), "the file written again after a " + what + " file is not restored");
 	Destroy(graphics, pipeline);
+}
+
+void CheckSiblingDeviceUuidReuse(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderModule& module,
+                                 const fs::path& parent_directory) {
+	if (graphics.driver_id != vk::DriverId::eNvidiaProprietary) return;
+	const auto saved_dir = graphics.compute_pipeline_binary_directory;
+	const auto sibling_dir = parent_directory / "sibling-uuid";
+	std::error_code ec;
+	fs::remove_all(sibling_dir, ec);
+	fs::create_directories(sibling_dir, ec);
+	graphics.compute_pipeline_binary_directory = sibling_dir;
+
+	PipelineCache::Pipeline pipeline;
+	Require(Create(graphics, pipeline, module, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
+	        "sibling UUID test could not create initial compute pipeline");
+	Destroy(graphics, pipeline);
+
+	fs::path active_bin;
+	for (const auto& entry: fs::directory_iterator(sibling_dir)) {
+		if (entry.path().extension() == ".bin") active_bin = entry.path();
+	}
+	Require(!active_bin.empty(), "sibling UUID test did not find saved .bin file");
+	const auto active_name   = active_bin.filename().string();
+	const auto pipeline_part = active_name.substr(17);
+	const auto orig_records  = RecordPaths(active_bin);
+	auto       bytes         = ReadFile(active_bin);
+	Require(bytes.size() >= HeaderSize, "sibling UUID test binary header truncated");
+	bytes[28] = static_cast<char>(static_cast<uint8_t>(bytes[28]) ^ 0xffu);
+	uint32_t dev_size = 0;
+	std::memcpy(&dev_size, bytes.data() + 8, sizeof(dev_size));
+	Require(dev_size == 32u, "sibling UUID test unexpected device key size");
+	const uint64_t sibling_hash = XXH3_64bits(bytes.data() + 12, dev_size);
+	char           sibling_prefix[20];
+	std::snprintf(sibling_prefix, sizeof(sibling_prefix), "%016llx", static_cast<unsigned long long>(sibling_hash));
+	const auto sibling_bin = sibling_dir / (std::string(sibling_prefix) + "-" + pipeline_part);
+	for (const auto& rec: orig_records) {
+		const auto rec_name = rec.filename().string();
+		const auto dst_rec  = sibling_dir / (std::string(sibling_prefix) + rec_name.substr(16));
+		fs::rename(rec, dst_rec);
+	}
+	WriteFile(sibling_bin, bytes);
+	fs::remove(active_bin);
+	Require(!fs::exists(active_bin), "sibling UUID test could not remove active .bin");
+
+	Check(ComputePipelineOnDisk(graphics, module),
+	      "NVIDIA sibling pipelineCacheUUID binary was not detected by Probe");
+	const uint64_t before_compiles = DriverPipelineCompileCount();
+	const auto     status          = Create(graphics, pipeline, module, ComputePipelineCacheMode::Full);
+	Check(status == vk::Result::eSuccess && pipeline.pipeline != nullptr,
+	      "NVIDIA sibling pipelineCacheUUID binary was not reused");
+	Check(DriverPipelineCompileCount() == before_compiles,
+	      "NVIDIA sibling pipelineCacheUUID reuse triggered a driver compile");
+	if (status == vk::Result::eSuccess && pipeline.pipeline != nullptr) {
+		Check(dispatcher.Run(pipeline, 71u) == Expected(71u, BigSteps),
+		      "NVIDIA sibling-reused pipeline computes a wrong value");
+	}
+	Destroy(graphics, pipeline);
+	Check(fs::exists(active_bin), "NVIDIA sibling-reused binary was not promoted to the active device key");
+
+	graphics.compute_pipeline_binary_directory = saved_dir;
+	fs::remove_all(sibling_dir, ec);
+
+	const auto neg_dir = parent_directory / "sibling-neg-cache";
+	fs::remove_all(neg_dir, ec);
+	fs::create_directories(neg_dir, ec);
+	const auto saved_cwd = fs::current_path();
+	fs::current_path(neg_dir);
+	graphics.compute_pipeline_binary_directory = "./.";
+
+	Require(Create(graphics, pipeline, module, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
+	        "negative cache test could not create initial compute pipeline");
+	Destroy(graphics, pipeline);
+	fs::path base_bin;
+	for (const auto& entry: fs::directory_iterator(neg_dir)) {
+		if (entry.path().extension() == ".bin") base_bin = entry.path();
+	}
+	Require(!base_bin.empty(), "negative cache test did not find saved .bin file");
+	const auto base_name      = base_bin.filename().string();
+	const auto base_dev_pref  = base_name.substr(0, 16);
+	const auto base_pipe_part = base_name.substr(17);
+	const auto base_recs      = RecordPaths(base_bin);
+	auto       base_bytes     = ReadFile(base_bin);
+	for (size_t i = 0; i < 65u; ++i) {
+		char dummy_name[64];
+		std::snprintf(dummy_name, sizeof(dummy_name), "%s-%016zx.bin", base_dev_pref.c_str(), 0xdead0000u + i);
+		WriteFile(neg_dir / dummy_name, base_bytes);
+	}
+	ShaderModule small_mod;
+	MakeModule(graphics, small_mod, ChainShader(SmallSteps), 0x5199);
+	Check(!ComputePipelineOnDisk(graphics, small_mod),
+	      "negative cache test expected uncached module to miss before sibling exists");
+
+	auto sibling_bytes = base_bytes;
+	sibling_bytes[28] = static_cast<char>(static_cast<uint8_t>(sibling_bytes[28]) ^ 0xffu);
+	uint32_t dev_sz = 0;
+	std::memcpy(&dev_sz, sibling_bytes.data() + 8, sizeof(dev_sz));
+	const uint64_t sib_hash = XXH3_64bits(sibling_bytes.data() + 12, dev_sz);
+	char sib_prefix[20];
+	std::snprintf(sib_prefix, sizeof(sib_prefix), "%016llx", static_cast<unsigned long long>(sib_hash));
+	const auto sib_bin = neg_dir / (std::string(sib_prefix) + "-" + base_pipe_part);
+	for (const auto& rec: base_recs) {
+		const auto rec_name = rec.filename().string();
+		fs::copy_file(rec, neg_dir / (std::string(sib_prefix) + rec_name.substr(16)), fs::copy_options::overwrite_existing);
+	}
+	WriteFile(sib_bin, sibling_bytes);
+	fs::remove(base_bin);
+
+	PipelineCache::Pipeline small_pipe;
+	Require(Create(graphics, small_pipe, small_mod, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
+	        "negative cache test could not create second own pipeline to trigger NoteOwnComputeBinaryDirWrite");
+	Destroy(graphics, small_pipe);
+	graphics.device.destroyShaderModule(small_mod.module, nullptr);
+
+	Check(ComputePipelineOnDisk(graphics, module),
+	      "NoteOwnComputeBinaryDirWrite poisoned negative SiblingDeviceKeys cache");
+	const uint64_t compiles_before = DriverPipelineCompileCount();
+	const auto     reused          = Create(graphics, pipeline, module, ComputePipelineCacheMode::Full);
+	Check(reused == vk::Result::eSuccess && pipeline.pipeline != nullptr,
+	      "sibling binary after own write was not reused");
+	Check(DriverPipelineCompileCount() == compiles_before,
+	      "sibling binary after own write triggered a driver compile");
+	Destroy(graphics, pipeline);
+
+	fs::current_path(saved_cwd);
+	graphics.compute_pipeline_binary_directory = saved_dir;
+	fs::remove_all(neg_dir, ec);
 }
 
 void RefusedRecord(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderModule& module, const fs::path& path,
@@ -985,6 +1112,49 @@ void TestDriverDictionaryReconciliationUnit(const GraphicContext& host) {
 		const auto& state_c = mock.devices[static_cast<VkDevice>(ctx_c.device)];
 		Check(state_c.saw_seed_before_capture && state_c.active_dict_id == 0x11223344u,
 		      "fresh device C did not seed the existing on-disk driver dictionary before first capture");
+
+		const auto dir_sib = directory / "sibling-seed";
+		fs::create_directories(dir_sib, error);
+		GraphicContext ctx_s1;
+		GraphicContext ctx_s2;
+		init_context(ctx_s1, 0x9004);
+		init_context(ctx_s2, 0x9005);
+		ctx_s1.compute_pipeline_binary_directory = dir_sib;
+		ctx_s2.compute_pipeline_binary_directory = dir_sib;
+		const auto mod_s1 = make_mod(0xa004);
+		const auto mod_s2 = make_mod(0xa005);
+		mock.expected_raw_by_module[0xa004] = make_raw(4u);
+		mock.expected_raw_by_module[0xa005] = make_raw(5u);
+		mock.capture_dict_by_device[0x9004] = dict_a;
+		mock.capture_dict_by_device[0x9005] = dict_b;
+		Check(Create(ctx_s1, pipeline, mod_s1, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
+		      "sibling seed source device failed to capture pipeline");
+		pipeline = {};
+		fs::path s1_bin;
+		for (const auto& entry: fs::directory_iterator(dir_sib)) {
+			if (entry.path().extension() == ".bin") s1_bin = entry.path();
+		}
+		Require(!s1_bin.empty(), "sibling seed test did not find saved .bin file");
+		auto s1_bytes = ReadFile(s1_bin);
+		s1_bytes[28] = static_cast<char>(static_cast<uint8_t>(s1_bytes[28]) ^ 0xffu);
+		uint32_t s1_dev_sz = 0;
+		std::memcpy(&s1_dev_sz, s1_bytes.data() + 8, sizeof(s1_dev_sz));
+		const uint64_t sib_seed_hash = XXH3_64bits(s1_bytes.data() + 12, s1_dev_sz);
+		char sib_seed_prefix[20];
+		std::snprintf(sib_seed_prefix, sizeof(sib_seed_prefix), "%016llx", static_cast<unsigned long long>(sib_seed_hash));
+		const auto s1_name = s1_bin.filename().string();
+		for (const auto& rec: RecordPaths(s1_bin)) {
+			const auto rec_name = rec.filename().string();
+			fs::rename(rec, dir_sib / (std::string(sib_seed_prefix) + rec_name.substr(16)));
+		}
+		WriteFile(dir_sib / (std::string(sib_seed_prefix) + "-" + s1_name.substr(17)), s1_bytes);
+		fs::remove(s1_bin);
+		Check(Create(ctx_s2, pipeline, mod_s2, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
+		      "fresh device with only sibling dictionary failed to capture");
+		pipeline = {};
+		const auto& state_s2 = mock.devices[static_cast<VkDevice>(ctx_s2.device)];
+		Check(state_s2.saw_seed_before_capture && state_s2.active_dict_id == 0x11223344u,
+		      "fresh device did not seed driver dictionary from sibling device prefix");
 	}
 	fs::remove_all(directory, error);
 }
@@ -1228,6 +1398,7 @@ int Run(GraphicContext& graphics) {
 			Destroy(graphics, pipeline);
 #endif
 
+			CheckSiblingDeviceUuidReuse(graphics, dispatcher, big, directory);
 			CheckSharedRecords(directory);
 			if (g_failures == 0) {
 				std::printf("%s: ok (%s, %u words, index %ju bytes, records %ju bytes, compile %.1f ms, restore %.1f ms)\n",
