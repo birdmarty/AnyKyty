@@ -1,4 +1,5 @@
 #include "prx/libc/include/general/ExportMacros.hpp"
+#include "prx/libSceAgcDriver/Execution/include/OpenXrSession.hpp"
 #include "prx/libSceAgcDriver/include/AgcDriver.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include <cstdint>
@@ -269,5 +270,13 @@ int APS5_VABI sceAgcDriverUnknown_yuO_plus_lNrj_plus_Do(std::int32_t kind, std::
     return static_cast<int>(0x8A6D0003u);
 }
 APS5_EXPORT("yuO+lNrj+Do", sceAgcDriverUnknown_yuO_plus_lNrj_plus_Do);
+
+bool AgcDriverOpenXrSessionActive_nid_no_patch() {
+    return false;
+}
+
+bool AgcDriverOpenXrHeadsetAvailable_nid_no_patch() {
+    return false;
+}
 
 }
