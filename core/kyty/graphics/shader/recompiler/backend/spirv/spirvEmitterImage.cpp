@@ -1813,7 +1813,8 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 				}
 				if (MarkedProgram(state.program.shader_hash)) {
 					const auto axis = [&](uint32_t index) {
-						if (dimension_info.coordinate_components == 1u) return index == 0u ? coord : ConstantU32(state, 0u);
+						if (index >= dimension_info.coordinate_components) return ConstantU32(state, 0u);
+						if (dimension_info.coordinate_components == 1u) return coord;
 						const auto value = state.builder.AllocateId();
 						state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), value, coord, index);
 						return value;
