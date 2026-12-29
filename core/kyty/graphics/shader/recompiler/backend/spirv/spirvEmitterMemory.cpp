@@ -5255,6 +5255,67 @@ uint32_t EmitReadConst(ValueEmitContext& ctx, const IR::Inst& inst) {
 	return EmitNative<spv::OpLoad, IR::Type::U32>(state, pointer);
 }
 
+void PlanScalarUniformGroups(EmitterState& state) {
+	state.scalar_uniform_groups_planned = true;
+	const auto& program                 = state.program;
+	for (const auto* block: program.blocks) {
+		std::vector<const IR::Inst*> candidates;
+		for (const auto& inst: *block) {
+			if (inst.GetOpcode() != IR::ValueOpcode::ReadConstBuffer) continue;
+			const auto& mem = program.memory_info.at(inst.Flags<IR::MemoryFlags>().index);
+			if (mem.planning_only || mem.coherent || mem.kind == IR::ResourceKind::IndirectBuffer ||
+			    static_cast<int32_t>(mem.offset) < 0) {
+				continue;
+			}
+			if (inst.Arg(1).Resolve().IsImmediate()) continue;
+			if (mem.resource >= program.info.buffers.size() ||
+			    program.info.buffers[mem.resource].uniform_index == UINT32_MAX) {
+				continue;
+			}
+			candidates.push_back(&inst);
+		}
+		std::vector<bool> taken(candidates.size(), false);
+		for (size_t i = 0; i < candidates.size(); i++) {
+			if (taken[i]) continue;
+			const auto& lead     = *candidates[i];
+			const auto& lead_mem = program.memory_info.at(lead.Flags<IR::MemoryFlags>().index);
+			const auto  lead_arg = lead.Arg(1).Resolve();
+			std::vector<const IR::Inst*> members {&lead};
+			uint32_t low_word  = lead_mem.offset >> 2u;
+			uint32_t high_word = low_word;
+			for (size_t j = i + 1; j < candidates.size(); j++) {
+				if (taken[j]) continue;
+				const auto& other     = *candidates[j];
+				const auto& other_mem = program.memory_info.at(other.Flags<IR::MemoryFlags>().index);
+				if (other_mem.resource != lead_mem.resource) continue;
+				if (!(other.Arg(1).Resolve() == lead_arg)) continue;
+				const auto word = other_mem.offset >> 2u;
+				low_word        = std::min(low_word, word);
+				high_word       = std::max(high_word, word);
+				taken[j]        = true;
+				members.push_back(&other);
+			}
+			if (members.size() < 2u) continue;
+			for (const auto* member: members) {
+				ScalarUniformGroupPlan plan;
+				plan.leader = &lead;
+				if (member == &lead) {
+					plan.members   = members;
+					plan.low_word  = low_word;
+					plan.high_word = high_word;
+				}
+				state.scalar_uniform_group_plan[member] = std::move(plan);
+			}
+		}
+	}
+}
+
+const ScalarUniformGroupPlan* FindScalarUniformGroup(EmitterState& state, const IR::Inst& inst) {
+	if (!state.scalar_uniform_groups_planned) PlanScalarUniformGroups(state);
+	const auto found = state.scalar_uniform_group_plan.find(&inst);
+	return found == state.scalar_uniform_group_plan.end() ? nullptr : &found->second;
+}
+
 void EmitReadConstBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto mem = ctx.Memory(inst);
 	if (mem.planning_only) return;
@@ -5263,7 +5324,12 @@ void EmitReadConstBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
 		ctx.Define(inst, LoadIndirectScalarBuffer(ctx, inst));
 		return;
 	}
-	auto& state        = ctx.state;
+	auto& state = ctx.state;
+	if (const auto found = ctx.scalar_uniform_results.find(&inst);
+	    found != ctx.scalar_uniform_results.end() && found->second.first == state.block_epoch) {
+		ctx.Define(inst, found->second.second);
+		return;
+	}
 	mem.kind           = IR::ResourceKind::ScalarBuffer;
 	const auto offset = inst.Arg(1).Resolve();
 	const auto static_index = offset.IsImmediate()
@@ -5333,8 +5399,118 @@ void EmitReadConstBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
 		ctx.Define(inst, bounded_load());
 		return;
 	}
-	const auto fits = Binary(state, spv::OpULessThan, TypeBool(state), element, ConstantU32(state, uniform_words));
-	ctx.Define(inst, EmitValueIfElse(state, fits, TypeU32(state), bounded_load, storage_load));
+	const auto u32 = TypeU32(state);
+	const auto boolean = TypeBool(state);
+	const auto size_words = Binary(state, spv::OpShiftRightLogical, u32,
+	                               state.memory_byte_sizes[resource.descriptor_index], ConstantU32(state, 2));
+	const auto size_fits = Binary(state, spv::OpULessThanEqual, boolean, size_words, ConstantU32(state, uniform_words));
+	const auto* group = FindScalarUniformGroup(state, inst);
+	if (group != nullptr && group->leader == &inst) {
+		const auto base_off_words = Binary(state, spv::OpShiftRightLogical, u32,
+		                                   state.memory_byte_offsets[resource.descriptor_index], ConstantU32(state, 2));
+		const auto base_elem = Binary(state, spv::OpIAdd, u32,
+		                              Binary(state, spv::OpShiftRightLogical, u32, ctx.Arg(inst, 1), ConstantU32(state, 2)),
+		                              base_off_words);
+		const auto storage_access = PrepareMemoryResourceAccess(state, mem);
+		const auto min_elem = group->low_word == 0u
+		                          ? base_elem
+		                          : Binary(state, spv::OpIAdd, u32, base_elem, ConstantU32(state, group->low_word));
+		const auto max_elem = group->high_word == 0u
+		                          ? base_elem
+		                          : Binary(state, spv::OpIAdd, u32, base_elem, ConstantU32(state, group->high_word));
+		const auto span_fits = group->low_word == group->high_word
+		                           ? Binary(state, spv::OpULessThan, boolean, max_elem, ConstantU32(state, uniform_words))
+		                           : AndCondition(state,
+		                                          Binary(state, spv::OpULessThan, boolean, max_elem, ConstantU32(state, uniform_words)),
+		                                          Binary(state, spv::OpUGreaterThanEqual, boolean, max_elem, min_elem));
+		const auto fits = Binary(state, spv::OpLogicalOr, boolean, size_fits, span_fits);
+		const size_t count = group->members.size();
+		std::vector<uint32_t> elems(count);
+		std::vector<uint32_t> in_bounds(count);
+		std::vector<uint32_t> safe(count);
+		for (size_t k = 0; k < count; k++) {
+			const auto& member_mem = ctx.Memory(*group->members[k]);
+			const auto word_off = member_mem.offset >> 2u;
+			elems[k] = word_off == 0u
+			               ? base_elem
+			               : Binary(state, spv::OpIAdd, u32, base_elem, ConstantU32(state, word_off));
+			in_bounds[k] = Binary(state, spv::OpULessThan, boolean, elems[k], size_words);
+			safe[k] = SpeculativeElementIndex(state, GuardStrategy::Select, in_bounds[k], elems[k]);
+		}
+		const auto then_label  = state.builder.AllocateId();
+		const auto else_label  = state.builder.AllocateId();
+		const auto merge_label = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpSelectionMerge, merge_label, spv::SelectionControlMaskNone);
+		state.builder.AddFunction(spv::OpBranchConditional, fits, then_label, else_label);
+		EmitLabel(state, then_label);
+		std::vector<uint32_t> ubo_vals(count);
+		for (size_t k = 0; k < count; k++) {
+			ubo_vals[k] = LoadUniformBufferWord(state, resource.uniform_index, safe[k]);
+		}
+		const auto then_end = state.current_label;
+		state.builder.AddFunction(spv::OpBranch, merge_label);
+		EmitLabel(state, else_label);
+		std::vector<uint32_t> ssbo_vals(count);
+		const auto strategy = LoadGuardStrategy(state, storage_access);
+		constexpr uint32_t last_element = UINT32_MAX >> 2u;
+		for (size_t k = 0; k < count; k++) {
+			if (strategy == GuardStrategy::Select && !state.profile.robust_buffer_access) {
+				ssbo_vals[k] = EmitAccessLoad(state, u32, EmitMemoryElementPointer(state, storage_access, safe[k]),
+				                              storage_access);
+			} else if (state.profile.robust_buffer_access && !storage_access.physical) {
+				const auto elem_s = EmitGlsl<GLSLstd450UMin, IR::Type::U32>(state, elems[k], ConstantU32(state, last_element));
+				ssbo_vals[k] = EmitAccessLoad(state, u32, EmitMemoryElementPointer(state, storage_access, elem_s),
+				                              storage_access);
+			} else {
+				auto elem_s = elems[k];
+				if (state.profile.robust_buffer_access) {
+					elem_s = EmitGlsl<GLSLstd450UMin, IR::Type::U32>(state, elem_s, ConstantU32(state, last_element));
+				}
+				const auto cond_s = EmitStorageElementInBounds(state, storage_access, elem_s);
+				const auto safe_s = SpeculativeElementIndex(state, strategy, cond_s, elem_s);
+				ssbo_vals[k] = EmitGuardedValue(state, strategy, cond_s, ValueShape {u32, 1u}, ConstantU32(state, 0),
+				                                [&]() {
+					                                return EmitAccessLoad(state, u32,
+					                                                      EmitMemoryElementPointer(state, storage_access, safe_s),
+					                                                      storage_access);
+				                                });
+			}
+		}
+		const auto else_end = state.current_label;
+		state.builder.AddFunction(spv::OpBranch, merge_label);
+		EmitLabel(state, merge_label);
+		std::vector<uint32_t> phis(count);
+		for (size_t k = 0; k < count; k++) {
+			const auto phi = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpPhi, u32, phi, ubo_vals[k], then_end, ssbo_vals[k], else_end);
+			phis[k] = phi;
+		}
+		for (size_t k = 0; k < count; k++) {
+			const auto final_val = Select(state, u32, in_bounds[k], phis[k], ConstantU32(state, 0));
+			if (k == 0u) {
+				ctx.Define(inst, final_val);
+			} else {
+				ctx.scalar_uniform_results[group->members[k]] = {state.block_epoch, final_val};
+			}
+		}
+		return;
+	}
+	const auto in_bounds = Binary(state, spv::OpULessThan, boolean, element, size_words);
+	const auto safe = SpeculativeElementIndex(state, GuardStrategy::Select, in_bounds, element);
+	const auto fits = Binary(state, spv::OpLogicalOr, boolean, size_fits,
+	                         Binary(state, spv::OpULessThan, boolean, element, ConstantU32(state, uniform_words)));
+	const auto raw = EmitValueIfElse(
+	    state, fits, u32,
+	    [&]() { return LoadUniformBufferWord(state, resource.uniform_index, safe); },
+	    [&]() {
+		    const auto access = PrepareMemoryResourceAccess(state, mem);
+		    const auto strategy = LoadGuardStrategy(state, access);
+		    if (strategy == GuardStrategy::Select && !state.profile.robust_buffer_access) {
+			    return EmitAccessLoad(state, u32, EmitMemoryElementPointer(state, access, safe), access);
+		    }
+		    return storage_load();
+	    });
+	ctx.Define(inst, Select(state, u32, in_bounds, raw, ConstantU32(state, 0)));
 }
 
 uint32_t EmitLoadDeviceAddressU32(ValueEmitContext& ctx, const IR::Inst& inst) {

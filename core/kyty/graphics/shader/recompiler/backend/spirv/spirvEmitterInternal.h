@@ -223,6 +223,13 @@ struct BdaGroupPointers {
 	uint32_t unaligned  = 0;
 };
 
+struct ScalarUniformGroupPlan {
+	const IR::Inst*              leader    = nullptr;
+	std::vector<const IR::Inst*> members;
+	uint32_t                     low_word  = 0;
+	uint32_t                     high_word = 0;
+};
+
 struct EmitterState {
 	EmitterState(IR::Program& program_, ShaderStageInputInfo input_info_, const Profile& profile_)
 	    : builder(program_.stage == ShaderType::Mesh ? 0x00010400u : 0x00010300u),
@@ -388,6 +395,8 @@ struct EmitterState {
 	std::map<std::array<uint32_t, 2>, uint32_t>      bda_load_functions;
 	std::unordered_map<const IR::Inst*, BdaGroupPlan> bda_group_plan;
 	bool                                             bda_groups_planned      = false;
+	std::unordered_map<const IR::Inst*, ScalarUniformGroupPlan> scalar_uniform_group_plan;
+	bool                                                        scalar_uniform_groups_planned = false;
 	uint64_t                                         block_epoch             = 0;
 	uint32_t                                         indirect_format_function = 0;
 	uint32_t                                         indirect_format_geometry_function = 0;
@@ -945,6 +954,7 @@ struct ValueEmitContext {
 	uint32_t                                                           scratch_u32_variable = 0;
 	uint32_t                                                           relative_vgpr_variable = 0;
 	std::unordered_map<const IR::Inst*, BdaGroupPointers>              bda_groups;
+	std::unordered_map<const IR::Inst*, std::pair<uint64_t, uint32_t>> scalar_uniform_results;
 	ValueEmitContext*                                                  other_half = nullptr;
 	uint32_t                                                           half       = 0;
 	bool                                                               quad_read  = false;
