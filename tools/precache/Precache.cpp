@@ -582,7 +582,7 @@ int InventoryShaders(const char* assets, const char* destination, std::span<char
 
 }
 
-int PrepareComputeRecipe(const char* signatures, const char* function_path);
+int PrepareComputeRecipe(const char* signatures, const char* function_path, bool maintenance8);
 
 static int PrecacheMain(int argc, char** argv) {
 	if (argc > 1 && std::strcmp(argv[1], "--inventory") == 0) {
@@ -605,11 +605,21 @@ static int PrecacheMain(int argc, char** argv) {
 		return 64;
 	}
 	if (argc > 1 && std::strcmp(argv[1], "--prepare-compute") == 0) {
-		const char* functions = nullptr;
-		int         next      = 2;
-		if (argc > next && std::strncmp(argv[next], "--functions=", 12) == 0) functions = argv[next++] + 12;
+		const char* functions    = nullptr;
+		bool        maintenance8 = false;
+		int         next         = 2;
+		while (argc > next) {
+			if (std::strncmp(argv[next], "--functions=", 12) == 0) {
+				functions = argv[next++] + 12;
+			} else if (std::strcmp(argv[next], "--maintenance8") == 0) {
+				maintenance8 = true;
+				next++;
+			} else {
+				break;
+			}
+		}
 		if (argc > next + 1) return 64;
-		return PrepareComputeRecipe(argc == next + 1 ? argv[next] : nullptr, functions);
+		return PrepareComputeRecipe(argc == next + 1 ? argv[next] : nullptr, functions, maintenance8);
 	}
 	if (argc < 4) {
 		std::fprintf(stderr, "usage: kyty_precache <work directory> <title id> <version> [seconds=3600] "

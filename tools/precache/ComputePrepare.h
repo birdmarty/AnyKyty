@@ -29,7 +29,8 @@ struct PreparedComputeRecipe {
 [[nodiscard]] PreparedComputeRecipe PrepareComputeModules(uint64_t hash, std::span<const uint32_t> code,
                                                           const ComputeHeader&            header,
                                                           std::span<const ManifestModule> recorded,
-                                                          std::span<const std::span<const uint32_t>> functions = {});
+                                                          std::span<const std::span<const uint32_t>> functions = {},
+                                                          bool maintenance8 = false);
 
 }
 

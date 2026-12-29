@@ -44,6 +44,20 @@ class PrecacheSelectionTest(unittest.TestCase):
             failed = subprocess.run(command, capture_output=True, text=True)
             self.assertIn('1 store programs lack creation headers', failed.stderr)
             self.assertFalse(output.exists())
+            tolerant = subprocess.run([*command, '--allow-missing-headers'], capture_output=True, text=True, check=True)
+            self.assertIn('1 store programs lack creation headers and are skipped', tolerant.stdout)
+            self.assertEqual(output.read_text(encoding='utf-8').splitlines(), [
+                'kyty compute recipes 2',
+                f'{compute_hash:016x} 8 4 1 798720 196612 0 0 ; 8 4 1 798720 196612 32768 0',
+            ])
+            output.unlink()
+            incomplete_compute = bytearray(shader)
+            struct.pack_into('<I', incomplete_compute, 96 + 3 * 8, 0x999)
+            headers.write_bytes(incomplete_compute)
+            bad = subprocess.run([*command, '--allow-missing-headers'], capture_output=True, text=True)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn('1 compute programs lack static state', bad.stderr)
+            self.assertFalse(output.exists())
             headers.write_bytes(shader + other_wave + same_state + graphics)
             subprocess.run(command, check=True, capture_output=True)
             self.assertEqual(output.read_text(encoding='utf-8').splitlines(), [
@@ -295,6 +309,28 @@ class PrecacheSelectionTest(unittest.TestCase):
             self.assertEqual(res.returncode, 1)
             self.assertEqual(res.stderr, '')
             self.assertTrue(custom_out.is_dir())
+
+
+    def test_prepare_compute_input_forwards_maintenance8_flag(self):
+        mod = runpy.run_path(str(PRECACHE))
+        prepare_compute_input = mod['prepare_compute_input']
+        seen = []
+
+        def fake_run_guarded(command, work, log, payload):
+            seen.append(list(command))
+            return 1
+
+        prepare_compute_input.__globals__['run_guarded'] = fake_run_guarded
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            item = (0x1234, 4, 0, 16, [(8, 4, 1, 0, 0, 0, 0)])
+            prepare_compute_input(item, b'\x00' * 16, root, 'kyty_precache', {}, lambda raw, _n: raw,
+                                  None, {}, None, False)
+            (root / 'm8').mkdir()
+            prepare_compute_input(item, b'\x00' * 16, root / 'm8', 'kyty_precache', {}, lambda raw, _n: raw,
+                                  None, {}, None, True)
+            self.assertNotIn('--maintenance8', seen[0])
+            self.assertIn('--maintenance8', seen[1])
 
 
 if __name__ == '__main__':
