@@ -125,6 +125,73 @@ void CheckStage(ShaderType type, std::span<const uint32_t> code, const char* nam
 	Check(HasCapability(stage.spirv, spv::CapabilityStorageBuffer8BitAccess) &&
 	          HasCapability(stage.spirv, spv::CapabilityStorageBuffer16BitAccess),
 	      label + ": the live format reads and writes narrow components through 8 and 16 bit views");
+	if (type == ShaderType::Vertex) {
+		uint32_t u32_id = 0u;
+		uint32_t v4u32_id = 0u;
+		uint32_t decoder_fn_type = 0u;
+		uint32_t decoder_id = 0u;
+		for (size_t at = 5; at < stage.spirv.size();) {
+			const auto count = stage.spirv[at] >> 16u;
+			const auto op = stage.spirv[at] & 0xffffu;
+			if (count == 0u || at + count > stage.spirv.size()) break;
+			if (op == spv::OpTypeInt && count == 4u && stage.spirv[at + 2u] == 32u && stage.spirv[at + 3u] == 0u) {
+				u32_id = stage.spirv[at + 1u];
+			} else if (op == spv::OpTypeVector && count == 4u && stage.spirv[at + 2u] == u32_id &&
+			           stage.spirv[at + 3u] == 4u) {
+				v4u32_id = stage.spirv[at + 1u];
+			} else if (op == spv::OpTypeFunction && count == 7u && stage.spirv[at + 2u] == v4u32_id &&
+			           stage.spirv[at + 3u] == u32_id && stage.spirv[at + 4u] == u32_id &&
+			           stage.spirv[at + 5u] == u32_id && stage.spirv[at + 6u] == v4u32_id) {
+				decoder_fn_type = stage.spirv[at + 1u];
+			} else if (op == spv::OpFunction && count >= 5u && decoder_fn_type != 0u &&
+			           stage.spirv[at + 4u] == decoder_fn_type) {
+				decoder_id = stage.spirv[at + 2u];
+			} else if (op == spv::OpName && count >= 3u) {
+				std::string name;
+				for (size_t w = 2; w < count; ++w) {
+					for (uint32_t byte = 0; byte < 4u; ++byte) {
+						const char ch = static_cast<char>((stage.spirv[at + w] >> (byte * 8u)) & 0xffu);
+						if (ch == '\0') break;
+						name.push_back(ch);
+					}
+				}
+				if (name == "decode_formatted_element") decoder_id = stage.spirv[at + 1u];
+			}
+			at += count;
+		}
+		Check(decoder_id != 0u, label + ": decode_formatted_element exists");
+		if (decoder_id != 0u) {
+			size_t labels = 0u, switches = 0u, branches = 0u, convert_u_to_f = 0u;
+			bool inside = false;
+			for (size_t at = 5; at < stage.spirv.size();) {
+				const auto count = stage.spirv[at] >> 16u;
+				const auto op = stage.spirv[at] & 0xffffu;
+				if (count == 0u || at + count > stage.spirv.size()) break;
+				if (op == spv::OpFunction && count >= 3u && stage.spirv[at + 2u] == decoder_id) inside = true;
+				if (inside) {
+					labels += op == spv::OpLabel ? 1u : 0u;
+					switches += op == spv::OpSwitch ? 1u : 0u;
+					branches += op == spv::OpBranchConditional ? 1u : 0u;
+					convert_u_to_f += op == spv::OpConvertUToF ? 1u : 0u;
+					if (op == spv::OpFunctionEnd) break;
+				}
+				at += count;
+			}
+			Check(labels == 1u && switches == 0u && branches == 0u,
+			      label + ": decode_formatted_element is single-block and branchless");
+			Check(convert_u_to_f == 1u,
+			      label + ": decode_formatted_element folds ufloat10/11 into half unpack (ConvertUToF=" +
+			          std::to_string(convert_u_to_f) + ")");
+		}
+	}
+	size_t umods = 0u;
+	for (size_t at = 5; at < stage.spirv.size();) {
+		const auto count = stage.spirv[at] >> 16u;
+		if (count == 0u || at + count > stage.spirv.size()) break;
+		if ((stage.spirv[at] & 0xffffu) == spv::OpUMod) ++umods;
+		at += count;
+	}
+	Check(umods == 0u, label + ": live formatted module avoids integer modulo for component swizzles");
 	if (const char* directory = std::getenv("KYTY_FORMATTED_SPIRV_DIR")) {
 		std::filesystem::create_directories(directory);
 		std::ofstream out(std::filesystem::path(directory) / (label + ".spv"), std::ios::binary | std::ios::trunc);
