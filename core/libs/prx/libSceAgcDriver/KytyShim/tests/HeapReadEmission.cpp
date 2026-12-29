@@ -846,6 +846,80 @@ std::string ReadSpirvString(std::span<const uint32_t> words) {
 	return text;
 }
 
+void CheckFoldedRawSwizzleAndZeroSoffsetBounds() {
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	const std::vector<uint32_t> plan_user_data(16, 0u);
+	const std::vector<uint32_t> code {
+	    0x34020082u,
+	    0x7e020280u, 0x7e040281u, 0x7e060282u, 0x7e080283u,
+	    0xe07c2010u, 0x80000100u,
+	    0xbf810000u,
+	};
+	Recompiler::CompileOptions options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = 64;
+	options.shader_hash        = 0x51d0u;
+	options.dump_ir            = false;
+	options.emit_debug_info    = true;
+	options.user_data          = plan_user_data;
+	options.input_info.compute = &info;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	const auto plan       = IR::ExtractResourcePlan(translated.program);
+	std::array<uint32_t, 16> user {};
+	user[0] = static_cast<uint32_t>(TextureA);
+	user[1] = static_cast<uint32_t>(TextureA >> 32u) & 0xffffu;
+	user[2] = 512u;
+	user[3] = 0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u);
+	const IR::SrtRuntime       runtime {.user_data = user, .runtime_compute_buffer_addresses = true};
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization specialization;
+	Check(IR::MaterializeResources(plan, runtime, snapshot, specialization),
+	      "folded raw swizzle/bounds: runtime compute buffer materializes");
+	const auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0);
+	Check(!compiled.spirv.empty(), "folded raw swizzle/bounds: the module compiles");
+	if (compiled.spirv.empty()) return;
+	bool       valid    = false;
+	const auto messages = ValidationMessages(compiled.spirv, valid);
+	Check(valid, "folded raw swizzle/bounds: the module validates: " + messages);
+	const auto instructions = Parse(compiled.spirv);
+	std::map<uint32_t, uint32_t> const_u32;
+	for (const auto& inst: instructions) {
+		if (inst.op == spv::OpConstant && inst.words.size() == 4u) {
+			const_u32[inst.words[2]] = inst.words[3];
+		}
+	}
+	size_t const_swizzle_masks = 0;
+	size_t zero_ule            = 0;
+	for (const auto& inst: instructions) {
+		if (inst.op == spv::OpBitwiseAnd && inst.words.size() >= 5u) {
+			const auto lhs = const_u32.find(inst.words[3]);
+			const auto rhs = const_u32.find(inst.words[4]);
+			if (lhs != const_u32.end() && rhs != const_u32.end() &&
+			    (rhs->second == 3u || rhs->second == 0xfffffffcu)) {
+				++const_swizzle_masks;
+			}
+		}
+		if (inst.op == spv::OpULessThanEqual && inst.words.size() >= 5u) {
+			const auto lhs = const_u32.find(inst.words[3]);
+			if (lhs != const_u32.end() && lhs->second == 0u) {
+				++zero_ule;
+			}
+		}
+	}
+	Check(const_swizzle_masks == 0u && zero_ule == 0u,
+	      "folded raw swizzle/bounds: omits redundant const masks and 0 <= x (masks=" +
+	          std::to_string(const_swizzle_masks) + ", zero_ule=" + std::to_string(zero_ule) + ")");
+	std::printf("%s: folded raw swizzle/bounds: masks=%zu zero_ule=%zu words=%zu\n",
+	            g_name, const_swizzle_masks, zero_ule, compiled.spirv.size());
+}
+
 void CheckLiveFormattedComputeDecoder() {
 	ShaderComputeInputInfo info {};
 	info.wave_size          = 64;
@@ -2408,6 +2482,7 @@ int main() {
 		CheckTableDegamma();
 		CheckTablePlaceholder();
 		CheckLiveFormattedComputeDecoder();
+		CheckFoldedRawSwizzleAndZeroSoffsetBounds();
 		CheckBranchlessRobustRawLoad();
 		CheckLiveFormattedOutlining();
 		CheckImageHeapOutlining();
