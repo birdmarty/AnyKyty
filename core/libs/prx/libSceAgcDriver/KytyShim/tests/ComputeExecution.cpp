@@ -2531,8 +2531,28 @@ bool HalfIsNan(uint32_t half) {
 	return (half & 0x7c00u) == 0x7c00u && (half & 0x3ffu) != 0u;
 }
 
+uint32_t HalfRtzBits(uint32_t bits) {
+	const auto abs       = bits & 0x7fffffffu;
+	const auto sign      = (bits >> 16u) & 0x8000u;
+	const auto exp       = abs >> 23u;
+	const auto mant      = abs & 0x007fffffu;
+	const auto shift     = std::min(126u - exp, 31u);
+	const auto sub       = (mant | 0x00800000u) >> shift;
+	const auto truncated = abs >> 13u;
+	const auto normal    = std::min(truncated - 0x1c000u, 0x7bffu);
+	const auto finite    = abs < 0x38800000u ? sub : normal;
+	const auto nan       = (truncated & 0x03ffu) | 0x7e00u;
+	const auto special   = mant == 0u ? 0x7c00u : nan;
+	const auto magnitude = abs >= 0x7f800000u ? special : finite;
+	return sign | magnitude;
+}
+
 uint32_t ExpectedStoredComponent(const Recompiler::Format::BufferFormatInfo& info, uint32_t data, uint32_t data_bits) {
 	using T          = Recompiler::Format::ComponentType;
+	if (info.type == T::Float && info.component_bits[0] < 16u) {
+		const auto half = data_bits == 16u ? (data & 0xffffu) : HalfRtzBits(data);
+		return half > 0x7c00u ? 0u : (half >> (15u - info.component_bits[0]));
+	}
 	if (data_bits == 16u && info.type == T::Float && info.component_bits[0] == 16u) return data & 0xffffu;
 	if (data_bits == 16u) {
 		if (info.type == T::Uint) data &= 0xffffu;
@@ -2608,7 +2628,8 @@ void RuntimeFormatStores(const Gpu& gpu) {
 	                              F::k32SInt,   F::k16Float,   F::k32Float,  F::k8UNorm,    F::k16UNorm,
 	                              F::k8SNorm,   F::k16SNorm,   F::k8UScaled, F::k16UScaled, F::k8SScaled,
 	                              F::k16SScaled, F::k16_16Float, F::k8_8_8_8UNorm, F::k32_32UInt, F::k8_8SNorm,
-	                              F::k16_16_16_16SInt, F::k8_8_8_8UScaled, F::k11_11_10UInt, F::k10_10_10_2UInt};
+	                              F::k16_16_16_16SInt, F::k8_8_8_8UScaled, F::k11_11_10UInt, F::k10_10_10_2UInt,
+	                              F::k10_11_11Float, F::k11_11_10Float};
 	constexpr std::array<std::array<uint32_t, 7>, 4> codes16 {{
 	    {0x34020084u, 0xe0381000u, 0x80000201u, 0xbf8c3f70u, 0xe2101000u, 0x80010201u, 0xbf810000u},
 	    {0x34020084u, 0xe0381000u, 0x80000201u, 0xbf8c3f70u, 0xe2141000u, 0x80010201u, 0xbf810000u},
@@ -2704,6 +2725,127 @@ void RuntimeFormatStores(const Gpu& gpu) {
 		}
 	}
 	Check(ties_checked >= 16u, "rounding ties were found for the normalized formats");
+	struct TailCase {
+		F        format;
+		uint32_t data_bits;
+		uint32_t offset;
+		uint32_t value;
+	};
+	constexpr std::array<TailCase, 13> tail_cases {{
+	    {F::k16UInt, 32u, 4u, 0x1234u},
+	    {F::k16UInt, 16u, 4u, 0xabcd1234u},
+	    {F::k16SNorm, 32u, 4u, 0xbf000000u},
+	    {F::k16SNorm, 16u, 4u, 0xb800b800u},
+	    {F::k8UInt, 32u, 4u, 0x5au},
+	    {F::k8UInt, 32u, 5u, 0x7eu},
+	    {F::k8SNorm, 32u, 5u, 0xbf800000u},
+	    {F::k8SNorm, 16u, 5u, 0xbc00bc00u},
+	    {F::k8_8UInt, 32u, 4u, 0x5au},
+	    {F::k8_8UInt, 32u, 5u, 0x7eu},
+	    {F::k8_8SNorm, 32u, 4u, 0xbf000000u},
+	    {F::k8_8SNorm, 16u, 5u, 0xbc00bc00u},
+	    {F::k10_11_11Float, 32u, 4u, 0x3f800000u},
+	}};
+	alignas(256) static std::array<uint32_t, 4> tail_input {};
+	alignas(256) static std::array<uint8_t, 16> tail_output {};
+	for (const auto& tc: tail_cases) {
+		const auto info = Recompiler::Format::GetFormatInfo(tc.format);
+		tail_input.fill(0u);
+		tail_input[0] = tc.value;
+		tail_output.fill(0xa5u);
+		const std::array<uint32_t, 9> code {
+		    0x7e020280u, 0xe0381000u, 0x80000201u, 0xbf8c3f70u, 0x7e020200u | (0x80u + tc.offset),
+		    tc.data_bits == 16u ? 0xe2101000u : 0xe0101000u, 0x80010201u, 0xbf810000u, 0u,
+		};
+		const auto word3 = 0xfacu | (static_cast<uint32_t>(tc.format) << 12u) | (1u << 24u) | (3u << 28u);
+		bool       runtime_format = false;
+		Dispatch   dispatch;
+		dispatch.name               = "live format 6-byte tail store";
+		dispatch.code               = std::span(code).first(8u);
+		dispatch.threads            = 1u;
+		dispatch.specialize_buffers = false;
+		dispatch.runtime_format     = &runtime_format;
+		dispatch.user_data =
+		    TwoBuffers(BufferDescriptor(tail_input.data(), 16u, 0u, 0xfacu | (20u << 12u) | (1u << 24u) | (3u << 28u)),
+		               BufferDescriptor(tail_output.data(), 6u, 0u, word3));
+		Require(Run(gpu, dispatch), "live format 6-byte tail store: dispatch did not run");
+		Check(runtime_format, "live format 6-byte tail store: format was read at run time");
+		std::array<uint8_t, 16> tail_expected {};
+		std::fill_n(tail_expected.begin(), 6u, static_cast<uint8_t>(0xa5u));
+		if (info.byte_size <= 2u && tc.offset + info.byte_size <= 6u) {
+			const auto stored = ExpectedStoredComponent(info, tc.value, tc.data_bits);
+			const auto cbytes = info.component_bits[0] / 8u;
+			for (uint32_t b = 0; b < info.byte_size; ++b) {
+				tail_expected[tc.offset + b] = b < cbytes ? static_cast<uint8_t>(stored >> (b * 8u)) : 0u;
+			}
+		}
+		for (size_t b = 0; b < tail_expected.size(); ++b) {
+			Check(tail_output[b] == tail_expected[b],
+			      "live format 6-byte tail store format=" + std::to_string(static_cast<uint32_t>(tc.format)) +
+			          " d" + std::to_string(tc.data_bits) + " off=" + std::to_string(tc.offset) +
+			          " byte=" + std::to_string(b) + " got=" + Hex(tail_output[b]) +
+			          " expected=" + Hex(tail_expected[b]));
+		}
+	}
+	{
+		alignas(256) static std::array<uint32_t, 8> dual_output {};
+		tail_input = {0x11223344u, 0x55667788u, 0x99aabbccu, 0xddeeff00u};
+		dual_output.fill(0xa5a5a5a5u);
+		const std::array<uint32_t, 11> dual_zero_offset_code {
+		    0x7e020280u, 0xe0381000u, 0x80000201u, 0xbf8c3f70u,
+		    0x7e0c0280u, 0x7e0e0281u,
+		    0xe01c2000u, 0x80010206u,
+		    0xe01c2000u, 0x80010207u,
+		    0xbf810000u,
+		};
+		const auto word3 = 0xfacu | (static_cast<uint32_t>(F::k32_32_32_32UInt) << 12u) | (1u << 24u) | (3u << 28u);
+		bool       runtime_format = false;
+		Dispatch   dispatch;
+		dispatch.name               = "live format dual zero-offset xyzw store";
+		dispatch.code               = dual_zero_offset_code;
+		dispatch.threads            = 1u;
+		dispatch.specialize_buffers = false;
+		dispatch.runtime_format     = &runtime_format;
+		dispatch.user_data =
+		    TwoBuffers(BufferDescriptor(tail_input.data(), 16u, 0u, 0xfacu | (20u << 12u) | (1u << 24u) | (3u << 28u)),
+		               BufferDescriptor(dual_output.data(), 2u, 16u, word3));
+		Require(Run(gpu, dispatch), "live format dual zero-offset xyzw store: dispatch did not run");
+		Check(runtime_format, "live format dual zero-offset xyzw store: format was read at run time");
+		for (size_t i = 0; i < dual_output.size(); ++i) {
+			const auto expected_word = tail_input[i % 4u];
+			Check(dual_output[i] == expected_word,
+			      "live format dual zero-offset xyzw store word=" + std::to_string(i) +
+			          " got=" + Hex(dual_output[i]) + " expected=" + Hex(expected_word));
+		}
+	}
+	{
+		tail_input.fill(0u);
+		tail_input[0] = 0x12345678u;
+		tail_output.fill(0xa5u);
+		const std::array<uint32_t, 9> wrap_store_code {
+		    0x7e020280u, 0xe0381000u, 0x80000201u, 0xbf8c3f70u,
+		    0x7e0202ffu, 0xfffffffcu,
+		    0xe0101004u, 0x80010201u,
+		    0xbf810000u,
+		};
+		bool     runtime_format = false;
+		Dispatch dispatch;
+		dispatch.name               = "live format raw store voffset wrap";
+		dispatch.code               = wrap_store_code;
+		dispatch.threads            = 1u;
+		dispatch.specialize_buffers = false;
+		dispatch.runtime_format     = &runtime_format;
+		dispatch.user_data =
+		    TwoBuffers(BufferDescriptor(tail_input.data(), 16u, 0u, 0xfacu | (20u << 12u) | (1u << 24u) | (3u << 28u)),
+		               BufferDescriptor(tail_output.data(), 16u, 0u, 0xfacu | (1u << 24u) | (3u << 28u)));
+		Require(Run(gpu, dispatch), "live format raw store voffset wrap: dispatch did not run");
+		Check(runtime_format, "live format raw store voffset wrap: format was read at run time");
+		for (size_t b = 0; b < tail_output.size(); ++b) {
+			Check(tail_output[b] == 0xa5u,
+			      "live format raw store voffset wrap byte=" + std::to_string(b) +
+			          " got=" + Hex(tail_output[b]) + " expected=0xa5");
+		}
+	}
 }
 
 void RuntimeFormatLoads16(const Gpu& gpu) {

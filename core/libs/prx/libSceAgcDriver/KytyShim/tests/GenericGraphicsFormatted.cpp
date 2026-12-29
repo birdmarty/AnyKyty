@@ -15,6 +15,7 @@
 #include <fstream>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -38,6 +39,11 @@ constexpr std::array<uint32_t, 23> DualRuntimeVertexWords {
     0x7e000d05u, 0x080200f4u, 0x10020300u, 0x100202f4u, 0x060202f3u, 0x060400f3u, 0x10040500u, 0x060404f3u, 0x4c140a82u,
     0xe00c2000u, 0x8002060au, 0xe00c2010u, 0x80020a0au, 0xbf8c3f70u, 0xe01c2000u, 0x80030605u, 0xe01c2010u, 0x80030a05u,
     0x7e060280u, 0x7e0802f2u, 0xf80008cfu, 0x04030201u, 0xbf810000u,
+};
+
+constexpr std::array<uint32_t, 13> DualLiveStorePixelWords {
+    0x7e020281u, 0xe00c2000u, 0x80000201u, 0xbf8c3f70u, 0x7e0c0280u, 0xe01c2000u, 0x80010206u,
+    0x7e0e0281u, 0xe01c2000u, 0x80010207u, 0xf800180fu, 0x05040302u, 0xbf810000u,
 };
 
 const char* g_name     = "kyty_shim_generic_graphics_formatted";
@@ -195,6 +201,52 @@ void CheckStage(ShaderType type, std::span<const uint32_t> code, const char* nam
 			          std::to_string(convert_u_to_f) + ")");
 		}
 	}
+	if (type == ShaderType::Pixel) {
+		size_t switches = 0;
+		uint32_t u32_id = 0u;
+		uint32_t v4u32_id = 0u;
+		uint32_t encode_fn_type = 0u;
+		uint32_t encode_id = 0u;
+		for (size_t at = 5; at < stage.spirv.size();) {
+			const auto count = stage.spirv[at] >> 16u;
+			const auto op = stage.spirv[at] & 0xffffu;
+			if (count == 0u || at + count > stage.spirv.size()) break;
+			if (op == spv::OpSwitch) ++switches;
+			if (op == spv::OpTypeInt && count == 4u && stage.spirv[at + 2u] == 32u && stage.spirv[at + 3u] == 0u) {
+				u32_id = stage.spirv[at + 1u];
+			} else if (op == spv::OpTypeVector && count == 4u && stage.spirv[at + 2u] == u32_id &&
+			           stage.spirv[at + 3u] == 4u) {
+				v4u32_id = stage.spirv[at + 1u];
+			} else if (op == spv::OpTypeFunction && count == 5u && stage.spirv[at + 2u] == u32_id &&
+			           stage.spirv[at + 3u] == v4u32_id && stage.spirv[at + 4u] == u32_id) {
+				encode_fn_type = stage.spirv[at + 1u];
+			} else if (op == spv::OpFunction && count == 5u && encode_fn_type != 0u &&
+			           stage.spirv[at + 4u] == encode_fn_type) {
+				encode_id = stage.spirv[at + 2u];
+			}
+			at += count;
+		}
+		Check(switches == 0u, label + ": live formatted pixel module emits zero switches");
+		Check(encode_id != 0u, label + ": encode_formatted_buffer helper accepts preloaded v4uint entry");
+		if (encode_id != 0u) {
+			size_t loads = 0u;
+			bool inside = false;
+			for (size_t at = 5; at < stage.spirv.size();) {
+				const auto count = stage.spirv[at] >> 16u;
+				const auto op = stage.spirv[at] & 0xffffu;
+				if (count == 0u || at + count > stage.spirv.size()) break;
+				if (op == spv::OpFunction && count >= 3u && stage.spirv[at + 2u] == encode_id) inside = true;
+				if (inside) {
+					loads += op == spv::OpLoad ? 1u : 0u;
+					if (op == spv::OpFunctionEnd) break;
+				}
+				at += count;
+			}
+			Check(loads == 0u,
+			      label + ": encode_formatted_buffer helper performs zero Private LUT loads (loads=" +
+			          std::to_string(loads) + ")");
+		}
+	}
 	size_t umods = 0u;
 	for (size_t at = 5; at < stage.spirv.size();) {
 		const auto count = stage.spirv[at] >> 16u;
@@ -280,6 +332,69 @@ void CheckDualRuntimeLoadHoistsGeometry() {
 	std::printf("%s: dual_runtime_vertex: %zu words, geom_calls=%zu\n", g_name, spirv.size(), geom_calls);
 }
 
+void CheckDualLiveStore() {
+	const auto        stage = Compile(ShaderType::Pixel, DualLiveStorePixelWords);
+	const std::string label = "pixel_dual_store";
+	Check(stage.accepted && !stage.spirv.empty(), label + ": compiled: " + stage.refusal);
+	if (!stage.accepted || stage.spirv.empty()) return;
+	bool       valid    = false;
+	const auto messages = Validate(stage.spirv, valid);
+	Check(valid, label + ": valid SPIR-V: " + messages);
+	uint32_t                     void_id  = 0u;
+	uint32_t                     entry_id = 0u;
+	std::unordered_set<uint32_t> store_helper_types;
+	std::unordered_set<uint32_t> private_ptr_types;
+	std::unordered_set<uint32_t> private_ptrs;
+	for (size_t at = 5; at < stage.spirv.size();) {
+		const auto count = stage.spirv[at] >> 16u;
+		const auto op    = stage.spirv[at] & 0xffffu;
+		if (count == 0u || at + count > stage.spirv.size()) break;
+		if (op == spv::OpEntryPoint && count >= 3u) {
+			entry_id = stage.spirv[at + 2u];
+		} else if (op == spv::OpTypeVoid && count == 2u) {
+			void_id = stage.spirv[at + 1u];
+		} else if (op == spv::OpTypePointer && count == 4u &&
+		           stage.spirv[at + 2u] == static_cast<uint32_t>(spv::StorageClassPrivate)) {
+			private_ptr_types.insert(stage.spirv[at + 1u]);
+		} else if (op == spv::OpTypeFunction && (count == 7u || count == 10u) && void_id != 0u && stage.spirv[at + 2u] == void_id) {
+			store_helper_types.insert(stage.spirv[at + 1u]);
+		} else if (op == spv::OpVariable && count >= 4u &&
+		           stage.spirv[at + 3u] == static_cast<uint32_t>(spv::StorageClassPrivate)) {
+			private_ptrs.insert(stage.spirv[at + 2u]);
+		}
+		at += count;
+	}
+	size_t outlined_helpers = 0u;
+	size_t private_loads    = 0u;
+	bool   in_store_helper  = false;
+	for (size_t at = 5; at < stage.spirv.size();) {
+		const auto count = stage.spirv[at] >> 16u;
+		const auto op    = stage.spirv[at] & 0xffffu;
+		if (count == 0u || at + count > stage.spirv.size()) break;
+		if (op == spv::OpFunction && count == 5u) {
+			const auto fn_id   = stage.spirv[at + 2u];
+			const auto fn_type = stage.spirv[at + 4u];
+			in_store_helper = fn_id != entry_id && store_helper_types.contains(fn_type);
+			if (in_store_helper) ++outlined_helpers;
+		} else if (op == spv::OpFunctionEnd) {
+			in_store_helper = false;
+		} else if (in_store_helper) {
+			if ((op == spv::OpAccessChain || op == spv::OpInBoundsAccessChain || op == spv::OpCopyObject) &&
+			    count >= 4u && private_ptr_types.contains(stage.spirv[at + 1u])) {
+				private_ptrs.insert(stage.spirv[at + 2u]);
+			} else if (op == spv::OpLoad && count >= 4u && private_ptrs.contains(stage.spirv[at + 3u])) {
+				++private_loads;
+			}
+		}
+		at += count;
+	}
+	Check(outlined_helpers >= 1u,
+	      label + ": outlined store_live_formatted helper emitted (count=" + std::to_string(outlined_helpers) + ")");
+	Check(private_loads == 0u,
+	      label + ": outlined store_live_formatted helper performs zero Private LUT loads (loads=" +
+	          std::to_string(private_loads) + ")");
+}
+
 }
 
 int main() {
@@ -288,6 +403,7 @@ int main() {
 		CheckStage(ShaderType::Vertex, VertexWords, "vertex");
 		CheckStage(ShaderType::Pixel, PixelWords, "pixel");
 		CheckDualRuntimeLoadHoistsGeometry();
+		CheckDualLiveStore();
 	} catch (const std::exception& error) {
 		Check(false, std::string("stopped: ") + error.what());
 	}
