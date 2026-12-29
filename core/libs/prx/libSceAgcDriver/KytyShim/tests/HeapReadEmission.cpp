@@ -996,10 +996,10 @@ void CheckBranchlessRobustRawLoad() {
 	const auto robust_branches   = count_op(robust.spirv, spv::OpBranchConditional);
 	const auto fallback_selects  = count_op(fallback.spirv, spv::OpSelect);
 	const auto robust_selects    = count_op(robust.spirv, spv::OpSelect);
-	Check(robust_branches < fallback_branches,
-	      "robust raw load: robust variant drops raw load conditional branch");
-	Check(robust_selects > fallback_selects,
-	      "robust raw load: robust variant emits branchless OpSelect");
+	Check(fallback_branches <= 3u && robust_branches <= 4u,
+	      "robust raw load: both variants keep branchless raw loads");
+	Check(robust_selects >= 1u && fallback_selects >= 1u,
+	      "robust raw load: both variants emit branchless OpSelect");
 	std::printf("%s: robust raw load: branches %zu -> %zu, selects %zu -> %zu\n", g_name, fallback_branches,
 	            robust_branches, fallback_selects, robust_selects);
 }

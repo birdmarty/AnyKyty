@@ -1123,6 +1123,9 @@ static bool CanSpeculateRead(const EmitterState& state, const MemoryResourceAcce
 		return resource.speculative_read && resource.element_bits <= 32u &&
 		       (resource.kind == IR::ResourceKind::Buffer || resource.kind == IR::ResourceKind::ScalarBuffer);
 	}
+	if (resource.kind == IR::ResourceKind::ScalarBuffer && resource.speculative_read && resource.element_bits <= 32u) {
+		return true;
+	}
 	return resource.kind == IR::ResourceKind::Lds && state.lds_storage_class == spv::StorageClassWorkgroup;
 }
 
@@ -1142,7 +1145,7 @@ static GuardStrategy LoadGuardStrategy(const EmitterState& state,
 }
 
 static GuardStrategy AccessGuardStrategy(const EmitterState& state, const IR::MemoryInfo& mem) {
-	if (!state.profile.select_guarded_loads || !state.profile.robust_buffer_access ||
+	if ((!state.profile.select_guarded_loads && state.profile.robust_buffer_access) ||
 	    state.program.table_mode || mem.kind != IR::ResourceKind::Buffer || mem.coherent ||
 	    mem.resource >= state.program.info.buffers.size()) {
 		return GuardStrategy::Branch;
@@ -1178,11 +1181,17 @@ uint32_t LoadWordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR:
 		                        ConstantU32(ctx.state, 0),
 		                        [&]() { return LoadWordInBounds(ctx, resource, safe); });
 	}
-	if (!ctx.state.profile.select_guarded_loads && ctx.state.profile.robust_buffer_access &&
-	    resource.speculative_read && mem.kind == IR::ResourceKind::Buffer && !resource.physical &&
-	    !resource.non_uniform && !mem.coherent) {
-		return Select(ctx.state, TypeU32(ctx.state), in_bounds, LoadWordInBounds(ctx, resource, index),
-		              ConstantU32(ctx.state, 0));
+	if (resource.speculative_read &&
+	    mem.kind == IR::ResourceKind::Buffer && !resource.physical && !resource.non_uniform &&
+	    !mem.coherent && resource.object_pointer != 0u && resource.element_bits <= 32u) {
+		if (ctx.state.profile.robust_buffer_access) {
+			return Select(ctx.state, TypeU32(ctx.state), in_bounds, LoadWordInBounds(ctx, resource, index),
+			              ConstantU32(ctx.state, 0));
+		}
+		const auto safe = SpeculativeElementIndex(ctx.state, GuardStrategy::Select, in_bounds, index);
+		return EmitGuardedValue(ctx.state, GuardStrategy::Select, in_bounds, ValueShape {TypeU32(ctx.state), 1u},
+		                        ConstantU32(ctx.state, 0),
+		                        [&]() { return LoadWordInBounds(ctx, resource, safe); });
 	}
 	return EmitValueOrZeroIfCondition(ctx.state, in_bounds, [&]() { return LoadWordInBounds(ctx, resource, index); });
 }
@@ -5317,15 +5326,13 @@ void EmitReadConstBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
 		    Binary(state, spv::OpULessThan, TypeBool(state), element,
 		           Binary(state, spv::OpShiftRightLogical, TypeU32(state),
 		                  state.memory_byte_sizes[resource.descriptor_index], ConstantU32(state, 2)));
-		if (state.profile.select_guarded_loads && state.profile.robust_buffer_access) {
-			const auto safe = SpeculativeElementIndex(state, GuardStrategy::Select, in_bounds, element);
-			return EmitGuardedValue(state, GuardStrategy::Select, in_bounds, ValueShape {TypeU32(state), 1u},
-			                        ConstantU32(state, 0),
-			                        [&]() { return LoadUniformBufferWord(state, resource.uniform_index, safe); });
+		if (state.profile.robust_buffer_access && !state.profile.select_guarded_loads) {
+			return Select(state, TypeU32(state), in_bounds, uniform_load(), ConstantU32(state, 0));
 		}
-		return state.profile.robust_buffer_access
-		           ? Select(state, TypeU32(state), in_bounds, uniform_load(), ConstantU32(state, 0))
-		           : EmitValueOrZeroIfCondition(state, in_bounds, uniform_load);
+		const auto safe = SpeculativeElementIndex(state, GuardStrategy::Select, in_bounds, element);
+		return EmitGuardedValue(state, GuardStrategy::Select, in_bounds, ValueShape {TypeU32(state), 1u},
+		                        ConstantU32(state, 0),
+		                        [&]() { return LoadUniformBufferWord(state, resource.uniform_index, safe); });
 	};
 	constexpr uint32_t uniform_words = IR::UniformBufferBytes / sizeof(uint32_t);
 	constexpr uint32_t base_words    = IR::UniformBufferBaseSlack / sizeof(uint32_t);
