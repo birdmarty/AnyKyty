@@ -349,6 +349,7 @@ struct EmitterState {
 		uint32_t add_tid = 0;
 		uint32_t swizzle_shift = 0;
 		uint32_t swizzle_mask = 0;
+		uint32_t struct_max_idx = 0;
 		std::array<uint32_t, 2> lane {};
 		struct Records { uint32_t last, available; };
 		std::map<std::pair<uint32_t, uint32_t>, Records> records;
@@ -380,6 +381,40 @@ struct EmitterState {
 		std::array<uint32_t, 4> inv {};
 		std::array<uint32_t, 4> convert {};
 		std::array<uint32_t, 4> constant {};
+		std::array<uint32_t, 4> lshift {};
+		std::array<uint32_t, 4> right {};
+		std::array<uint32_t, 4> half_shift {};
+		std::array<uint32_t, 4> is_signed {};
+		std::array<uint32_t, 4> is_norm {};
+		std::array<uint32_t, 4> is_fp16 {};
+		std::array<uint32_t, 4> clamp_neg1 {};
+		uint32_t dwords = 0;
+		uint32_t check_struct = 0;
+		uint32_t bound_ge_fmt = 0;
+		uint32_t bound_lim_fmt = 0;
+		uint32_t bound_ge_4 = 0;
+		uint32_t bound_lim_4 = 0;
+		uint32_t eff_base_mask = 0;
+		uint32_t eff_offset_0 = 0;
+		uint32_t step_4 = 0;
+		uint32_t vec_offset = 0;
+		uint32_t vec_eff_off = 0;
+		uint32_t vec_eff_disp = 0;
+		uint32_t vec_zero_lim_ok = 0;
+		uint32_t vec_dwords = 0;
+		uint32_t vec_check_struct = 0;
+		uint32_t vec_lshift = 0;
+		uint32_t vec_right = 0;
+		uint32_t vec_half_shift = 0;
+		uint32_t vec_is_signed = 0;
+		uint32_t vec_is_norm = 0;
+		uint32_t vec_is_fp16 = 0;
+		uint32_t vec_clamp_neg1 = 0;
+		uint32_t vec_denom = 0;
+		uint32_t vec_inv = 0;
+		uint32_t vec_constant = 0;
+		uint32_t vec_convert = 0;
+		uint32_t vec_unknown = 0;
 		std::array<uint32_t, 4> store_kind {};
 		std::array<uint32_t, 4> store_size {};
 		std::array<uint32_t, 4> store_offset {};
@@ -428,6 +463,7 @@ struct EmitterState {
 	uint32_t                                         formatted_element_format_count = 0;
 	uint32_t                                         live_format_table = 0;
 	uint32_t                                         live_buffer_component_function = 0;
+	uint32_t                                         live_buffer_vec4_function      = 0;
 	std::array<uint32_t, 2>                          formatted_store_encode_functions {};
 	uint32_t                                         formatted_store_fields = 0;
 	struct LiveFormatHelperKey {
@@ -440,6 +476,7 @@ struct EmitterState {
 		bool     idxen           = false;
 		bool     offen           = false;
 		bool     is_store        = false;
+		bool     zero_offset     = false;
 		auto operator<=>(const LiveFormatHelperKey&) const = default;
 	};
 	struct ImageHeapHelperKey {
@@ -459,7 +496,7 @@ struct EmitterState {
 		uint32_t binding_type = 0;
 	};
 	std::map<LiveFormatHelperKey, LiveFormatHelperEntry> live_format_helpers;
-	std::map<std::array<uint32_t, 4>, uint32_t>      live_format_binding_values;
+	std::map<std::array<uint32_t, 6>, uint32_t>      live_format_binding_values;
 	std::map<ImageHeapHelperKey, uint32_t>           image_heap_helpers;
 	std::map<std::array<uint32_t, 4>, uint32_t>        indirect_buffer_load_functions;
 	uint32_t                                         bvh_intersect_function  = 0;
