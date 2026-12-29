@@ -492,6 +492,8 @@ struct PipelineCache::ManifestState {
 		std::function<void(const std::stop_token&)> run;
 		std::function<bool()>                       wanted;
 		uint64_t                                    compute_module_id = 0;
+		uint64_t                                    words             = 0;
+		uint32_t                                    rank              = UINT32_MAX;
 		bool                                        counted           = false;
 	};
 	ManifestCompileQueue<DeferredCompile> compile_queue {
@@ -563,8 +565,13 @@ struct PipelineCache::ManifestState {
 	}
 
 	[[nodiscard]] std::optional<size_t> NextBackgroundCompile() const {
-		if (!admission.Playing() && HasPendingLookups()) return std::nullopt;
-		return compile_queue.NextBackground(!admission.Playing());
+		if (!admission.Playing()) {
+			if (HasPendingLookups()) return std::nullopt;
+			return compile_queue.NextBackground(true, [](const DeferredCompile& a, const DeferredCompile& b) {
+				return a.rank != b.rank ? a.rank < b.rank : a.words > b.words;
+			});
+		}
+		return compile_queue.NextBackground(false);
 	}
 
 	std::optional<ManifestStartupWait> startup_wait;
@@ -6285,7 +6292,8 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 				});
 			};
 			bool       translate = false;
-			const auto large    = [&] { return allow_large || (state.startup && !state.admission.Playing()); };
+			const auto offline_lpt = [&] { return !state.admission.Playing(); };
+			const auto large    = [&] { return allow_large || (state.startup && offline_lpt()); };
 			const auto any_size = [&] { return large() || state.admission.Playing(); };
 			const auto eligible = [&](auto& jobs, auto small) {
 				return any_size() ? jobs.begin() : std::ranges::find_if(jobs, small);
@@ -6303,7 +6311,7 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 				if (compile_job) return true;
 				if (prefer_translation || (state.admission.Playing() && state.driver_waiting != 0)) {
 					module_job = NextManifestModule(state.module_jobs, state.module_rank, state.module_words, large(),
-					                                prefer_large);
+					                                prefer_large, offline_lpt());
 					translate  = module_job != state.module_jobs.end();
 					if (translate) return true;
 				}
@@ -6323,7 +6331,8 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 				if (pipeline_job != state.pipeline_jobs.end()) return true;
 				restore_job = restore_eligible(true);
 				if (restore_job != m_restore_jobs.end()) return true;
-				module_job = NextManifestModule(state.module_jobs, state.module_rank, state.module_words, large(), prefer_large);
+				module_job = NextManifestModule(state.module_jobs, state.module_rank, state.module_words, large(), prefer_large,
+				                                offline_lpt());
 				if (module_job != state.module_jobs.end()) return true;
 				compile_job = state.NextBackgroundCompile();
 				if (compile_job.has_value()) return true;
@@ -6383,8 +6392,23 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 				state.module_jobs.erase(module_job);
 				state.TakeModuleCode(index, code, back_code);
 			} else if (any_size() && !state.large_compute.empty()) {
-				compute = state.large_compute.front();
-				state.large_compute.pop_front();
+				if (!state.admission.Playing() && state.large_compute.size() > 1) {
+					auto best = state.large_compute.begin();
+					auto best_rank = UseRank(best->module->info.shader_hash);
+					for (auto it = std::next(best); it != state.large_compute.end(); ++it) {
+						const auto rank = UseRank(it->module->info.shader_hash);
+						if (rank < best_rank ||
+						    (rank == best_rank && it->module->spirv_words > best->module->spirv_words)) {
+							best = it;
+							best_rank = rank;
+						}
+					}
+					compute = *best;
+					state.large_compute.erase(best);
+				} else {
+					compute = state.large_compute.front();
+					state.large_compute.pop_front();
+				}
 			} else if (restore_job != m_restore_jobs.end()) {
 				restore = *restore_job;
 				m_restore_jobs.erase(restore_job);
@@ -7070,9 +7094,15 @@ void PipelineCache::CreateManifestStageLibrary(const AsyncPipelineJob& job, cons
 		}
 	});
 	if (deferred) {
-		state.Defer({.run = [this, job, manifest_index](const std::stop_token& token) {
-			CreateManifestStageLibrary(job, token, true, manifest_index);
-		}});
+		uint32_t stage_rank = 0;
+		for (const auto* s: job.stages) {
+			if (s != nullptr) stage_rank = std::max(stage_rank, UseRank(s->info.shader_hash));
+		}
+		state.Defer({.run   = [this, job, manifest_index](const std::stop_token& token) {
+			               CreateManifestStageLibrary(job, token, true, manifest_index);
+		               },
+		             .words = stage != nullptr ? stage->spirv_words : 0u,
+		             .rank  = stage_rank});
 		return;
 	}
 	if (manifest_index != UINT32_MAX) {
@@ -7259,10 +7289,16 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 		}
 	}) && admitted;
 	if (deferred) {
+		uint32_t pipeline_rank = 0;
+		for (const auto* stage: stages) {
+			if (stage != nullptr) pipeline_rank = std::max(pipeline_rank, UseRank(stage->info.shader_hash));
+		}
 		state.Defer({.run    = [this, key, stages, from_assets, stored, manifest_index](const std::stop_token& token) {
 			             CreateManifestGraphicsPipeline(key, stages, from_assets, stored, token, true, manifest_index);
 		             },
-		             .wanted = [&state, key] { return state.graphics_promotion.Wanted(key); }});
+		             .wanted = [&state, key] { return state.graphics_promotion.Wanted(key); },
+		             .words  = words,
+		             .rank   = pipeline_rank});
 		return;
 	}
 	{
@@ -7376,9 +7412,15 @@ void PipelineCache::PrepareManifestLibraries(const GraphicsPipelineKey& key, con
 		}
 	});
 	if (deferred) {
-		state.Defer({.run = [this, key, stages, from_assets](const std::stop_token& token) {
-			PrepareManifestLibraries(key, stages, from_assets, token, true);
-		}});
+		uint32_t pipeline_rank = 0;
+		for (const auto* stage: stages) {
+			if (stage != nullptr) pipeline_rank = std::max(pipeline_rank, UseRank(stage->info.shader_hash));
+		}
+		state.Defer({.run   = [this, key, stages, from_assets](const std::stop_token& token) {
+			               PrepareManifestLibraries(key, stages, from_assets, token, true);
+		               },
+		             .words = words,
+		             .rank  = pipeline_rank});
 	}
 }
 #endif
@@ -7487,7 +7529,9 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 			             CreateManifestComputePipeline(module, from_assets, token, true);
 		             },
 		             .wanted            = [&state, id = module.id] { return state.compute_promotion.Wanted(id); },
-		             .compute_module_id = module.id});
+		             .compute_module_id = module.id,
+		             .words             = module.spirv_words,
+		             .rank              = UseRank(module.info.shader_hash)});
 		return;
 	}
 	{

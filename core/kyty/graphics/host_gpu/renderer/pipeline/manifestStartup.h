@@ -55,10 +55,15 @@ inline std::vector<std::filesystem::path> FindManifestFiles(std::span<const std:
 }
 
 inline auto NextManifestModule(std::deque<uint32_t>& jobs, std::span<const uint32_t> ranks,
-                               std::span<const std::size_t> guest_words, bool allow_large, bool prefer_large) {
+                               std::span<const std::size_t> guest_words, bool allow_large, bool prefer_large,
+                               bool largest_first = false) {
 	constexpr std::size_t SmallGuestWords = 2048;
 	const auto small = [&](uint32_t job) { return guest_words[job] <= SmallGuestWords; };
 	if (!allow_large) return std::ranges::find_if(jobs, small);
+	if (largest_first && !jobs.empty()) {
+		const auto rank = [&](uint32_t job) { return ranks[job]; };
+		return std::prev(std::ranges::upper_bound(jobs, rank(jobs.front()), {}, rank));
+	}
 	if (prefer_large && !jobs.empty()) {
 		const auto rank = [&](uint32_t job) { return ranks[job]; };
 		const auto last = std::prev(std::ranges::upper_bound(jobs, rank(jobs.front()), {}, rank));
@@ -246,6 +251,16 @@ public:
 	[[nodiscard]] std::optional<size_t> NextBackground(bool uncapped = false) const {
 		if (!m_jobs.empty() && (uncapped || m_running < BackgroundLimit())) return size_t {0};
 		return std::nullopt;
+	}
+
+	template <class Better>
+	[[nodiscard]] std::optional<size_t> NextBackground(bool uncapped, Better&& better) const {
+		if (m_jobs.empty() || (!uncapped && m_running >= BackgroundLimit())) return std::nullopt;
+		size_t best = 0;
+		for (size_t i = 1; i < m_jobs.size(); ++i) {
+			if (better(m_jobs[i], m_jobs[best])) best = i;
+		}
+		return best;
 	}
 
 	template <class Wanted>
