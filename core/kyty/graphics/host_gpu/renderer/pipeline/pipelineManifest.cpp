@@ -565,13 +565,15 @@ struct PipelineCache::ManifestState {
 	}
 
 	[[nodiscard]] std::optional<size_t> NextBackgroundCompile() const {
-		if (!admission.Playing()) {
-			if (HasPendingLookups()) return std::nullopt;
-			return compile_queue.NextBackground(true, [](const DeferredCompile& a, const DeferredCompile& b) {
-				return a.rank != b.rank ? a.rank < b.rank : a.words > b.words;
+		if (admission.Playing()) {
+			return compile_queue.NextBackground(false, [](const DeferredCompile& a, const DeferredCompile& b) {
+				return a.rank != b.rank ? a.rank < b.rank : a.words < b.words;
 			});
 		}
-		return compile_queue.NextBackground(false);
+		if (HasPendingLookups()) return std::nullopt;
+		return compile_queue.NextBackground(true, [](const DeferredCompile& a, const DeferredCompile& b) {
+			return a.rank != b.rank ? a.rank < b.rank : a.words > b.words;
+		});
 	}
 
 	std::optional<ManifestStartupWait> startup_wait;
@@ -6293,6 +6295,7 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 				});
 			};
 			bool       translate = false;
+			bool       playing   = false;
 			const auto offline_lpt = [&] { return !state.admission.Playing(); };
 			const auto large    = [&] { return allow_large || (state.startup && offline_lpt()); };
 			const auto any_size = [&] { return large() || state.admission.Playing(); };
@@ -6310,13 +6313,14 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 				restore_job  = m_restore_jobs.end();
 				compile_job  = state.NextWantedCompile();
 				if (compile_job) return true;
-				if (prefer_translation || (state.admission.Playing() && state.driver_waiting != 0)) {
+				playing = state.admission.Playing();
+				if (prefer_translation || (playing && state.driver_waiting != 0)) {
 					module_job = NextManifestModule(state.module_jobs, state.module_rank, state.module_words, large(),
-					                                prefer_large, offline_lpt());
+					                                prefer_large && !playing, offline_lpt());
 					translate  = module_job != state.module_jobs.end();
 					if (translate) return true;
 				}
-				if (any_size() && !state.large_compute.empty()) return true;
+				if (!playing && any_size() && !state.large_compute.empty()) return true;
 				const auto restore_eligible = [&](bool library) {
 					return std::ranges::find_if(m_restore_jobs, [&](const AsyncPipelineJob& job) {
 						return job.library == library &&
@@ -6332,9 +6336,10 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 				if (pipeline_job != state.pipeline_jobs.end()) return true;
 				restore_job = restore_eligible(true);
 				if (restore_job != m_restore_jobs.end()) return true;
-				module_job = NextManifestModule(state.module_jobs, state.module_rank, state.module_words, large(), prefer_large,
-				                                offline_lpt());
+				module_job = NextManifestModule(state.module_jobs, state.module_rank, state.module_words, large(),
+				                                prefer_large && !playing, offline_lpt());
 				if (module_job != state.module_jobs.end()) return true;
+				if (playing && any_size() && !state.large_compute.empty()) return true;
 				compile_job = state.NextBackgroundCompile();
 				if (compile_job.has_value()) return true;
 				if (!state.startup && !state.scanning.load(std::memory_order_acquire) && !state.reg_jobs.empty() &&
@@ -6392,7 +6397,7 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 				index = *module_job;
 				state.module_jobs.erase(module_job);
 				state.TakeModuleCode(index, code, back_code);
-			} else if (any_size() && !state.large_compute.empty()) {
+			} else if (!playing && any_size() && !state.large_compute.empty()) {
 				if (!state.admission.Playing() && state.large_compute.size() > 1) {
 					auto best = state.large_compute.begin();
 					auto best_rank = UseRank(best->module->info.shader_hash);
@@ -6422,6 +6427,19 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 				index = *selected;
 				jobs.erase(selected);
 				if (!pipeline) state.TakeModuleCode(index, code, back_code);
+			} else if (playing && any_size() && !state.large_compute.empty()) {
+				auto best      = state.large_compute.begin();
+				auto best_rank = UseRank(best->module->info.shader_hash);
+				for (auto it = std::next(best); it != state.large_compute.end(); ++it) {
+					const auto rank = UseRank(it->module->info.shader_hash);
+					if (rank < best_rank ||
+					    (rank == best_rank && it->module->spirv_words < best->module->spirv_words)) {
+						best      = it;
+						best_rank = rank;
+					}
+				}
+				compute = *best;
+				state.large_compute.erase(best);
 			} else if (take_reg && !state.reg_jobs.empty()) {
 				const auto smallest = std::min_element(
 				    state.reg_jobs.begin(), state.reg_jobs.end(),

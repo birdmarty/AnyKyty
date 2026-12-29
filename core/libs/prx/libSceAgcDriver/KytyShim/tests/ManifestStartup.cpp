@@ -561,6 +561,28 @@ void CompileQueueKeepsLoadsAndTitleFirst() {
 	}
 	Check(order == (std::vector<int> {3, 2, 4, 1}),
 	      "offline background compile queue orders by lowest rank then largest SPIR-V word count");
+
+	ManifestCompileQueue<RankedJob> sjf_queue(3, 1);
+	sjf_queue.SetWorkers(8);
+	sjf_queue.Push({1, 200000, 1});
+	sjf_queue.Push({0, 90000, 2});
+	sjf_queue.Push({0, 15000, 3});
+	sjf_queue.Push({1, 10000, 4});
+	const auto sjf_better = [](const RankedJob& a, const RankedJob& b) {
+		return a.rank != b.rank ? a.rank < b.rank : a.words < b.words;
+	};
+	std::vector<int> sjf_order;
+	while (const auto pick = sjf_queue.NextBackground(false, sjf_better)) {
+		sjf_order.push_back(sjf_queue.Take(*pick).id);
+	}
+	Check(sjf_order == (std::vector<int> {3, 2, 4}),
+	      "playing background compile queue orders by lowest rank then smallest SPIR-V word count within BackgroundLimit");
+	Check(!sjf_queue.NextBackground(false, sjf_better).has_value() && sjf_queue.Size() == 1u,
+	      "playing background compile queue still respects BackgroundLimit");
+	sjf_queue.Done();
+	const auto last_sjf = sjf_queue.NextBackground(false, sjf_better);
+	Check(last_sjf.has_value() && sjf_queue.Take(*last_sjf).id == 1 && sjf_queue.Empty(),
+	      "largest higher-rank background compile job runs last once a slot frees");
 }
 
 void DriverCheckpointAdmission() {
