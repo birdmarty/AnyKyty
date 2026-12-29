@@ -34,6 +34,12 @@ constexpr std::array<uint32_t, 10> PixelWords {
     0xe01c2000u, 0x80010206u, 0xf800180fu, 0x05040302u, 0xbf810000u,
 };
 
+constexpr std::array<uint32_t, 23> DualRuntimeVertexWords {
+    0x7e000d05u, 0x080200f4u, 0x10020300u, 0x100202f4u, 0x060202f3u, 0x060400f3u, 0x10040500u, 0x060404f3u, 0x4c140a82u,
+    0xe00c2000u, 0x8002060au, 0xe00c2010u, 0x80020a0au, 0xbf8c3f70u, 0xe01c2000u, 0x80030605u, 0xe01c2010u, 0x80030a05u,
+    0x7e060280u, 0x7e0802f2u, 0xf80008cfu, 0x04030201u, 0xbf810000u,
+};
+
 const char* g_name     = "kyty_shim_generic_graphics_formatted";
 int         g_failures = 0;
 
@@ -125,6 +131,78 @@ void CheckStage(ShaderType type, std::span<const uint32_t> code, const char* nam
 	Check(HasCapability(stage.spirv, spv::CapabilityStorageBuffer8BitAccess) &&
 	          HasCapability(stage.spirv, spv::CapabilityStorageBuffer16BitAccess),
 	      label + ": the live format reads and writes narrow components through 8 and 16 bit views");
+	if (type == ShaderType::Vertex) {
+		uint32_t u32_id = 0u;
+		uint32_t v4u32_id = 0u;
+		uint32_t decoder_fn_type = 0u;
+		uint32_t decoder_id = 0u;
+		for (size_t at = 5; at < stage.spirv.size();) {
+			const auto count = stage.spirv[at] >> 16u;
+			const auto op = stage.spirv[at] & 0xffffu;
+			if (count == 0u || at + count > stage.spirv.size()) break;
+			if (op == spv::OpTypeInt && count == 4u && stage.spirv[at + 2u] == 32u && stage.spirv[at + 3u] == 0u) {
+				u32_id = stage.spirv[at + 1u];
+			} else if (op == spv::OpTypeVector && count == 4u && stage.spirv[at + 2u] == u32_id &&
+			           stage.spirv[at + 3u] == 4u) {
+				v4u32_id = stage.spirv[at + 1u];
+			} else if (op == spv::OpTypeFunction && count == 9u && stage.spirv[at + 2u] == v4u32_id &&
+			           stage.spirv[at + 3u] == v4u32_id && stage.spirv[at + 4u] == v4u32_id &&
+			           stage.spirv[at + 5u] == v4u32_id && stage.spirv[at + 6u] == u32_id &&
+			           stage.spirv[at + 7u] == u32_id && stage.spirv[at + 8u] == v4u32_id) {
+				decoder_fn_type = stage.spirv[at + 1u];
+			} else if (op == spv::OpFunction && count >= 5u && decoder_fn_type != 0u &&
+			           stage.spirv[at + 4u] == decoder_fn_type) {
+				decoder_id = stage.spirv[at + 2u];
+			} else if (op == spv::OpName && count >= 3u) {
+				std::string name;
+				for (size_t w = 2; w < count; ++w) {
+					for (uint32_t byte = 0; byte < 4u; ++byte) {
+						const char ch = static_cast<char>((stage.spirv[at + w] >> (byte * 8u)) & 0xffu);
+						if (ch == '\0') break;
+						name.push_back(ch);
+					}
+				}
+				if (name == "decode_formatted_element") decoder_id = stage.spirv[at + 1u];
+			}
+			at += count;
+		}
+		Check(decoder_id != 0u, label + ": decode_formatted_element exists");
+		if (decoder_id != 0u) {
+			size_t labels = 0u, switches = 0u, branches = 0u, convert_u_to_f = 0u, loads = 0u;
+			bool inside = false;
+			for (size_t at = 5; at < stage.spirv.size();) {
+				const auto count = stage.spirv[at] >> 16u;
+				const auto op = stage.spirv[at] & 0xffffu;
+				if (count == 0u || at + count > stage.spirv.size()) break;
+				if (op == spv::OpFunction && count >= 3u && stage.spirv[at + 2u] == decoder_id) inside = true;
+				if (inside) {
+					labels += op == spv::OpLabel ? 1u : 0u;
+					switches += op == spv::OpSwitch ? 1u : 0u;
+					branches += op == spv::OpBranchConditional ? 1u : 0u;
+					convert_u_to_f += op == spv::OpConvertUToF ? 1u : 0u;
+					loads += op == spv::OpLoad ? 1u : 0u;
+					if (op == spv::OpFunctionEnd) break;
+				}
+				at += count;
+			}
+			Check(labels == 1u && switches == 0u && branches == 0u,
+			      label + ": decode_formatted_element is single-block and branchless");
+			Check(loads == 0u,
+			      label + ": decode_formatted_element performs zero Private LUT loads (loads=" +
+			          std::to_string(loads) + ")");
+			Check(convert_u_to_f == 1u,
+			      label + ": decode_formatted_element folds ufloat10/11 into half unpack (ConvertUToF=" +
+			          std::to_string(convert_u_to_f) + ")");
+		}
+	}
+	size_t umods = 0u;
+	for (size_t at = 5; at < stage.spirv.size();) {
+		const auto count = stage.spirv[at] >> 16u;
+		if (count == 0u || at + count > stage.spirv.size()) break;
+		if ((stage.spirv[at] & 0xffffu) == spv::OpUMod) ++umods;
+		at += count;
+	}
+	Check(umods == 0u, label + ": live formatted module avoids integer modulo for component swizzles");
 	if (const char* directory = std::getenv("KYTY_FORMATTED_SPIRV_DIR")) {
 		std::filesystem::create_directories(directory);
 		std::ofstream out(std::filesystem::path(directory) / (label + ".spv"), std::ios::binary | std::ios::trunc);
@@ -134,6 +212,74 @@ void CheckStage(ShaderType type, std::span<const uint32_t> code, const char* nam
 	            stage.spirv.size());
 }
 
+void CheckDualRuntimeLoadHoistsGeometry() {
+	ShaderVertexInputInfo vertex {};
+	const std::vector<uint32_t> user(16, 0u);
+	Recompiler::CompileOptions  options;
+	options.stage             = ShaderType::Vertex;
+	options.dump_ir           = false;
+	options.user_data         = user;
+	options.shader_hash       = 0xf0a3u;
+	options.wave_size         = vertex.wave_size;
+	options.user_data_base    = 8;
+	options.input_info.vertex = &vertex;
+	const auto source         = Recompiler::PrepareShaderSource(DualRuntimeVertexWords, options);
+	auto       translated     = Recompiler::TranslateProgram(source.decoded, options);
+	const auto plan           = IR::ExtractResourcePlan(translated.program);
+	IR::ResourceSpecialization shape;
+	shape.buffers.resize(plan.info.buffers.size());
+	for (auto& buffer: shape.buffers) buffer.packed_stride = IR::RuntimeBufferFormat;
+	const auto spirv = Recompiler::CompileProgram(std::move(translated), options, shape, 0).spirv;
+	Check(!spirv.empty(), "dual_runtime_vertex: module compiles");
+	if (spirv.empty()) return;
+	bool       valid    = false;
+	const auto messages = Validate(spirv, valid);
+	Check(valid, "dual_runtime_vertex: module validates: " + messages);
+	uint32_t u32_id = 0u;
+	uint32_t v4u32_id = 0u;
+	uint32_t geom_fn_type = 0u;
+	uint32_t geom_id = 0u;
+	for (size_t at = 5; at < spirv.size();) {
+		const auto count = spirv[at] >> 16u;
+		const auto op    = spirv[at] & 0xffffu;
+		if (count == 0u || at + count > spirv.size()) break;
+		if (op == spv::OpTypeInt && count == 4u && spirv[at + 2u] == 32u && spirv[at + 3u] == 0u) {
+			u32_id = spirv[at + 1u];
+		} else if (op == spv::OpTypeVector && count == 4u && spirv[at + 2u] == u32_id && spirv[at + 3u] == 4u) {
+			v4u32_id = spirv[at + 1u];
+		} else if (op == spv::OpTypeFunction && count == 4u && spirv[at + 2u] == v4u32_id && spirv[at + 3u] == u32_id) {
+			geom_fn_type = spirv[at + 1u];
+		} else if (op == spv::OpFunction && count == 5u && geom_fn_type != 0u && spirv[at + 4u] == geom_fn_type) {
+			geom_id = spirv[at + 2u];
+		} else if (op == spv::OpName && count >= 3u) {
+			std::string name;
+			for (size_t w = 2; w < count; ++w) {
+				for (uint32_t byte = 0; byte < 4u; ++byte) {
+					const char ch = static_cast<char>((spirv[at + w] >> (byte * 8u)) & 0xffu);
+					if (ch == '\0') break;
+					name.push_back(ch);
+				}
+			}
+			if (name == "indirect_buffer_format_geometry") geom_id = spirv[at + 1u];
+		}
+		at += count;
+	}
+	Check(geom_id != 0u, "dual_runtime_vertex: indirect_buffer_format_geometry exists");
+	if (geom_id == 0u) return;
+	size_t geom_calls = 0u;
+	for (size_t at = 5; at < spirv.size();) {
+		const auto count = spirv[at] >> 16u;
+		const auto op    = spirv[at] & 0xffffu;
+		if (count == 0u || at + count > spirv.size()) break;
+		if (op == spv::OpFunctionCall && count >= 4u && spirv[at + 3u] == geom_id) ++geom_calls;
+		at += count;
+	}
+	Check(geom_calls == 1u,
+	      "dual_runtime_vertex: repeated runtime-formatted loads hoist geometry lookup (calls=" +
+	          std::to_string(geom_calls) + ")");
+	std::printf("%s: dual_runtime_vertex: %zu words, geom_calls=%zu\n", g_name, spirv.size(), geom_calls);
+}
+
 }
 
 int main() {
@@ -141,6 +287,7 @@ int main() {
 		ShaderInit();
 		CheckStage(ShaderType::Vertex, VertexWords, "vertex");
 		CheckStage(ShaderType::Pixel, PixelWords, "pixel");
+		CheckDualRuntimeLoadHoistsGeometry();
 	} catch (const std::exception& error) {
 		Check(false, std::string("stopped: ") + error.what());
 	}

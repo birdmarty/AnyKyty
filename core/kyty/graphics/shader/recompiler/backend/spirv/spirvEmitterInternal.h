@@ -374,7 +374,25 @@ struct EmitterState {
 		std::array<uint32_t, 4> store_size {};
 		std::array<uint32_t, 4> store_offset {};
 	};
+	struct RuntimeFormatMeta {
+		uint32_t word          = 0;
+		uint32_t format        = 0;
+		uint32_t bytes         = 0;
+		uint32_t nonzero       = 0;
+		uint32_t last_byte     = 0;
+		uint32_t count         = 0;
+		uint32_t base_mask_std = 0;
+		uint32_t base_mask_vtx = 0;
+		uint32_t is_uint       = 0;
+		uint32_t is_sint       = 0;
+		uint32_t is_int        = 0;
+		uint32_t lut_entry     = 0;
+		uint32_t lut_denom     = 0;
+		uint32_t lut_inv       = 0;
+		std::array<uint32_t, 4> step_offsets {};
+	};
 	std::vector<LiveFormat>                         live_formats;
+	std::unordered_map<uint64_t, RuntimeFormatMeta> runtime_formats;
 	uint32_t                                         fault_buffer_variable   = 0;
 	std::array<uint32_t, 4>                          mirror_metadata {};
 	uint32_t                                         deferred_host_accesses = 0;
@@ -394,6 +412,8 @@ struct EmitterState {
 	uint32_t                                         indirect_format_table = 0;
 	uint32_t                                         buffer_component_function = 0;
 	uint32_t                                         formatted_element_function = 0;
+	uint32_t                                         formatted_element_table = 0;
+	uint32_t                                         formatted_element_format_count = 0;
 	uint32_t                                         live_format_table = 0;
 	uint32_t                                         live_buffer_component_function = 0;
 	std::array<uint32_t, 2>                          formatted_store_encode_functions {};
