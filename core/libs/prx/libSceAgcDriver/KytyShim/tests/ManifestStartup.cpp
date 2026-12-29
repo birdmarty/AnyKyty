@@ -77,6 +77,14 @@ void ModuleScheduling() {
 	Check(*next(false, false) == 2, "a small worker can pass a large job");
 	jobs.erase(next(false, false));
 	Check(next(false, false) == jobs.end(), "only large workers can take the remaining jobs");
+	const std::array<uint32_t, 4> small_ranks {0, 0, 1, 1};
+	const std::array<size_t, 4> small_words {256, 1800, 64, 2048};
+	std::deque<uint32_t> small_jobs {0, 1, 2, 3};
+	Check(*NextManifestModule(small_jobs, small_ranks, small_words, true, false, true) == 1,
+	      "largest_first picks the largest module <= 2048 words within the best rank");
+	small_jobs.erase(small_jobs.begin() + 1);
+	Check(*NextManifestModule(small_jobs, small_ranks, small_words, true, false, true) == 0,
+	      "largest_first keeps rank 0 ahead of rank 1");
 }
 
 void VideoWait() {
@@ -532,6 +540,27 @@ void CompileQueueKeepsLoadsAndTitleFirst() {
 	Check(uncapped && startup_queue.Take(*uncapped) == 103, "uncapped startup queue should emit remaining compile job");
 	for (int i = 0; i < 4; ++i) startup_queue.Done();
 	Check(startup_queue.Running() == 0 && startup_queue.Empty(), "startup queue did not return to idle after Done");
+
+	struct RankedJob {
+		uint32_t rank;
+		uint64_t words;
+		int      id;
+	};
+	ManifestCompileQueue<RankedJob> lpt_queue(3, 1);
+	lpt_queue.SetWorkers(8);
+	lpt_queue.Push({1, 50000, 1});
+	lpt_queue.Push({0, 10000, 2});
+	lpt_queue.Push({0, 80000, 3});
+	lpt_queue.Push({1, 90000, 4});
+	const auto better = [](const RankedJob& a, const RankedJob& b) {
+		return a.rank != b.rank ? a.rank < b.rank : a.words > b.words;
+	};
+	std::vector<int> order;
+	while (const auto pick = lpt_queue.NextBackground(true, better)) {
+		order.push_back(lpt_queue.Take(*pick).id);
+	}
+	Check(order == (std::vector<int> {3, 2, 4, 1}),
+	      "offline background compile queue orders by lowest rank then largest SPIR-V word count");
 }
 
 void DriverCheckpointAdmission() {
