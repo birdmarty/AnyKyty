@@ -494,11 +494,33 @@ extern "C" std::uint32_t AgcDriverReserveEopFlipAt_nid_postfix(const AgcDriver::
 
 extern "C" void AgcDriverRegisterVideoOutput_nid_postfix(std::uint32_t handle, const std::shared_ptr<AgcDriver::IVideoOutput>& output) {
     if (output == nullptr) throw std::runtime_error("KytyShim: null video output");
-    auto* holder = new OutputHolder{output};
-    const auto status = Api().register_video_output(handle, reinterpret_cast<KytyDllVideoOutput*>(holder));
+    auto holder = std::make_unique<OutputHolder>(OutputHolder{output});
+    OutputHolder* raw = holder.get();
+    {
+        std::lock_guard lock(g_outputs_mutex);
+        const auto [it, inserted] = g_outputs.try_emplace(handle, raw);
+        if (!inserted) throw std::runtime_error("KytyShim: duplicate video output handle");
+    }
+    struct RollbackGuard {
+        std::uint32_t handle;
+        OutputHolder* raw;
+        std::unique_ptr<OutputHolder> owned;
+        ~RollbackGuard() {
+            if (!owned) return;
+            bool erased = false;
+            {
+                std::lock_guard lock(g_outputs_mutex);
+                if (const auto found = g_outputs.find(handle); found != g_outputs.end() && found->second == raw) {
+                    g_outputs.erase(found);
+                    erased = true;
+                }
+            }
+            if (!erased) (void)owned.release();
+        }
+    } rollback{handle, raw, std::move(holder)};
+    const auto status = Api().register_video_output(handle, reinterpret_cast<KytyDllVideoOutput*>(raw));
     if (status != KYTY_DLL_OK) DllFailed(status);
-    std::lock_guard lock(g_outputs_mutex);
-    g_outputs[handle] = holder;
+    (void)rollback.owned.release();
 }
 
 extern "C" void AgcDriverUnregisterVideoOutput_nid_postfix(std::uint32_t handle, const std::shared_ptr<AgcDriver::IVideoOutput>& output) {
