@@ -862,6 +862,89 @@ void TableModeAndLdsBranchlessLoads() {
 	Check(count_op(lds.spirv, OpSelect) >= 5u,
 	      "workgroup LDS loads missing branchless clamped selects (sel=" +
 	          std::to_string(count_op(lds.spirv, OpSelect)) + ")");
+
+	const auto compile_ro_cs = [&](const std::vector<uint32_t>& code, uint64_t hash) {
+		std::array<uint32_t, 16> s_user_data {};
+		const auto               s_src = MakeSharp(ConstantAddress, 64u, Format32UInt, SwizzleXyzw, 3u);
+		const auto               s_dst = MakeSharp(OutputAddress, 64u, Format32UInt, SwizzleXyzw, 3u);
+		std::copy_n(s_src.begin(), 4u, s_user_data.begin());
+		std::copy_n(s_dst.begin(), 4u, s_user_data.begin() + 4u);
+		ShaderComputeInputInfo s_info {};
+		s_info.wave_size          = 32;
+		s_info.host_subgroup_size = 32;
+		s_info.threads_num[0]     = 32;
+		s_info.threads_num[1]     = 1;
+		s_info.threads_num[2]     = 1;
+		s_info.thread_ids_num     = 1;
+		Recompiler::Spirv::Profile s_profile {};
+		s_profile.robust_buffer_access = false;
+		s_profile.select_guarded_loads = false;
+		Recompiler::CompileOptions s_opts;
+		s_opts.stage              = ShaderType::Compute;
+		s_opts.wave_size          = 32;
+		s_opts.host_subgroup_size = 32;
+		s_opts.shader_hash        = hash;
+		s_opts.dump_ir            = false;
+		s_opts.profile            = &s_profile;
+		s_opts.user_data          = cs_plan_ud;
+		s_opts.input_info.compute = &s_info;
+		const auto s_decoded      = Recompiler::PrepareShaderSource(code, s_opts);
+		auto       s_translated   = Recompiler::TranslateProgram(s_decoded.decoded, s_opts);
+		const auto s_plan         = IR::ExtractResourcePlan(s_translated.program);
+		const IR::SrtRuntime       s_runtime {.user_data = s_user_data, .read_specialization_memory = ReadMemory};
+		IR::ResourceSnapshot       s_snap;
+		IR::ResourceSpecialization s_spec;
+		Check(IR::MaterializeResources(s_plan, s_runtime, s_snap, s_spec), "ro_cs MaterializeResources failed");
+		return Recompiler::CompileProgram(std::move(s_translated), s_opts, s_spec, 0);
+	};
+
+	const std::vector<uint32_t> scalar_uniform_cs {
+	    0xf4200300u, 0xfa000000u,
+	    0xf4200340u, 0xfa000004u,
+	    0xf4200380u, 0xfa000008u,
+	    0xf42003c0u, 0xfa00000cu,
+	    0xbf8c0000u,
+	    0x7e04020cu,
+	    0x4a04040du,
+	    0x4a04040eu,
+	    0x4a04040fu,
+	    0xe0701000u, 0x80010200u,
+	    0xbf810000u,
+	};
+	const auto  su = compile_ro_cs(scalar_uniform_cs, 0x5ca1a01ull);
+	std::string su_msg;
+	Check(!su.spirv.empty() && ValidateSpirv(su.spirv, su_msg),
+	      "non-robust scalar uniform SPIR-V invalid: " + su_msg);
+	Check(count_op(su.spirv, OpBranchConditional) <= 3u && count_op(su.spirv, OpPhi) <= 1u &&
+	          count_op(su.spirv, OpSelect) >= 8u,
+	      "non-robust scalar uniform loads emitted branch/phi bounds checks (br=" +
+	          std::to_string(count_op(su.spirv, OpBranchConditional)) +
+	          " phi=" + std::to_string(count_op(su.spirv, OpPhi)) +
+	          " sel=" + std::to_string(count_op(su.spirv, OpSelect)) + ")");
+
+	const std::vector<uint32_t> ro_storage_cs {
+	    0xf4200300u, 0xfa000000u,
+	    0xf4200340u, 0xfa000004u,
+	    0xe0301000u, 0x80000300u,
+	    0xe0301004u, 0x80000400u,
+	    0xbf8c0000u,
+	    0x7e04020cu,
+	    0x4a04040du,
+	    0x4a040702u,
+	    0x4a040902u,
+	    0xe0701000u, 0x80010200u,
+	    0xbf810000u,
+	};
+	const auto  rs = compile_ro_cs(ro_storage_cs, 0x5ca1a02ull);
+	std::string rs_msg;
+	Check(!rs.spirv.empty() && ValidateSpirv(rs.spirv, rs_msg),
+	      "non-robust read-only storage SPIR-V invalid: " + rs_msg);
+	Check(count_op(rs.spirv, OpBranchConditional) <= 3u && count_op(rs.spirv, OpPhi) <= 1u &&
+	          count_op(rs.spirv, OpSelect) >= 8u,
+	      "non-robust read-only storage loads emitted branch/phi bounds checks (br=" +
+	          std::to_string(count_op(rs.spirv, OpBranchConditional)) +
+	          " phi=" + std::to_string(count_op(rs.spirv, OpPhi)) +
+	          " sel=" + std::to_string(count_op(rs.spirv, OpSelect)) + ")");
 }
 
 }
