@@ -353,6 +353,9 @@ struct EmitterState {
 		struct Records { uint32_t last, available; };
 		std::map<std::pair<uint32_t, uint32_t>, Records> records;
 		std::map<std::pair<uint32_t, uint64_t>, uint32_t> offsets;
+		uint32_t raw_avail = 0;
+		uint32_t raw_ge_offset = 0;
+		std::map<uint32_t, std::pair<uint32_t, uint32_t>> raw_zero_soff_bounds;
 		std::array<uint32_t, 4> elements {};
 	};
 	std::vector<BufferBounds>                       memory_bounds;

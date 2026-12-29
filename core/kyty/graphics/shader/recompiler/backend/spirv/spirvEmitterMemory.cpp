@@ -139,25 +139,41 @@ uint32_t RuntimeBufferAddress(EmitterState& state, EmitterState::BufferBounds& b
 			return std::pair {shift, mask};
 		});
 	}
-	if (immediate != 0u) offset = Binary(state, spv::OpIAdd, u32, offset, ConstantU32(state, immediate));
-	if (bounds.swizzle_shift == ConstantU32(state, 0)) {
-		const auto scaled = index == ConstantU32(state, 0)
-		                        ? ConstantU32(state, 0)
+	const auto zero_u32 = ConstantU32(state, 0u);
+	const bool const_offset = offset == zero_u32;
+	if (bounds.swizzle_shift == zero_u32) {
+		if (const_offset) {
+			offset = immediate != 0u ? ConstantU32(state, immediate) : zero_u32;
+		} else if (immediate != 0u) {
+			offset = Binary(state, spv::OpIAdd, u32, offset, ConstantU32(state, immediate));
+		}
+		const auto scaled = index == zero_u32
+		                        ? zero_u32
 		                        : Binary(state, spv::OpIMul, u32, index, stride);
-		const auto address = Binary(state, spv::OpIAdd, u32, scaled, offset);
-		return Binary(state, spv::OpIAdd, u32, address, soffset);
+		const auto address = offset == zero_u32 ? scaled : Binary(state, spv::OpIAdd, u32, scaled, offset);
+		return soffset == zero_u32 ? address : Binary(state, spv::OpIAdd, u32, address, soffset);
 	}
 	const auto shift = bounds.swizzle_shift;
-	const auto record = Binary(state, spv::OpIAdd, u32,
-	                           Binary(state, spv::OpIMul, u32,
-	                                  Binary(state, spv::OpShiftRightLogical, u32, index, shift), stride),
-	                           Binary(state, spv::OpBitwiseAnd, u32, offset, ConstantU32(state, ~3u)));
-	const auto lane = Binary(state, spv::OpIAdd, u32,
-	                         Binary(state, spv::OpShiftLeftLogical, u32,
-	                                Binary(state, spv::OpBitwiseAnd, u32, index, bounds.swizzle_mask), ConstantU32(state, 2u)),
-	                         Binary(state, spv::OpBitwiseAnd, u32, offset, ConstantU32(state, 3u)));
+	const auto base_record = Binary(state, spv::OpIMul, u32,
+	                                Binary(state, spv::OpShiftRightLogical, u32, index, shift), stride);
+	const auto base_lane = Binary(state, spv::OpShiftLeftLogical, u32,
+	                              Binary(state, spv::OpBitwiseAnd, u32, index, bounds.swizzle_mask), ConstantU32(state, 2u));
+	uint32_t record = 0u;
+	uint32_t lane = 0u;
+	if (const_offset) {
+		const uint32_t imm_hi = immediate & ~3u;
+		const uint32_t imm_lo = immediate & 3u;
+		record = imm_hi == 0u ? base_record : Binary(state, spv::OpIAdd, u32, base_record, ConstantU32(state, imm_hi));
+		lane = imm_lo == 0u ? base_lane : Binary(state, spv::OpIAdd, u32, base_lane, ConstantU32(state, imm_lo));
+	} else {
+		if (immediate != 0u) offset = Binary(state, spv::OpIAdd, u32, offset, ConstantU32(state, immediate));
+		record = Binary(state, spv::OpIAdd, u32, base_record,
+		                Binary(state, spv::OpBitwiseAnd, u32, offset, ConstantU32(state, ~3u)));
+		lane = Binary(state, spv::OpIAdd, u32, base_lane,
+		              Binary(state, spv::OpBitwiseAnd, u32, offset, ConstantU32(state, 3u)));
+	}
 	const auto address = Binary(state, spv::OpIAdd, u32, Binary(state, spv::OpShiftLeftLogical, u32, record, shift), lane);
-	return soffset == ConstantU32(state, 0) ? address : Binary(state, spv::OpIAdd, u32, address, soffset);
+	return soffset == zero_u32 ? address : Binary(state, spv::OpIAdd, u32, address, soffset);
 }
 
 uint32_t BufferStrideValue(EmitterState& state, const IR::MemoryInfo& mem, uint32_t packed) {
@@ -996,20 +1012,51 @@ uint32_t BufferIndexInBounds(ValueEmitContext& ctx, const IR::Inst& inst,
 	if (!resource.physical && (static_raw || live_raw != 0u)) {
 		const auto u32 = TypeU32(state);
 		const auto boolean = TypeBool(state);
+		const auto zero_u32 = ConstantU32(state, 0u);
 		const auto bytes = resource.byte_size;
-		const auto available = Binary(state, spv::OpISub, u32, bytes, resource.byte_offset);
 		const auto offset = args.dynamic_offset != 0u
 		    ? Binary(state, spv::OpIAdd, u32, voffset_arg, args.dynamic_offset)
 		    : mem.offset == 0u ? voffset_arg
+		    : voffset_arg == zero_u32 ? ConstantU32(state, mem.offset)
 		    : Binary(state, spv::OpIAdd, u32, voffset_arg, ConstantU32(state, mem.offset));
 		const auto soffset = soffset_arg;
-		const auto after_soffset = Binary(state, spv::OpISub, u32, available, soffset);
-		const auto max_offset = Binary(state, spv::OpISub, u32, after_soffset, payload_bytes);
-		raw_in_bounds = AndCondition(state, payload_in_bounds, AndCondition(state,
-		    AndCondition(state, Binary(state, spv::OpUGreaterThanEqual, boolean, bytes, resource.byte_offset),
-		                 Binary(state, spv::OpULessThanEqual, boolean, soffset, available)),
-		    AndCondition(state, Binary(state, spv::OpULessThanEqual, boolean, payload_bytes, after_soffset),
-		                 Binary(state, spv::OpULessThanEqual, boolean, offset, max_offset))));
+		if (!resource.non_uniform && binding < state.memory_bounds.size() &&
+		    bytes == state.memory_byte_sizes[binding] && resource.byte_offset == state.memory_byte_offsets[binding] &&
+		    soffset == zero_u32 && size.dynamic == 0u) {
+			auto& bounds = state.memory_bounds[binding];
+			if (bounds.raw_avail == 0u) {
+				std::tie(bounds.raw_avail, bounds.raw_ge_offset) = state.builder.InFunctionPrologue([&] {
+					const auto avail = Binary(state, spv::OpISub, u32, bytes, resource.byte_offset);
+					const auto ge = Binary(state, spv::OpUGreaterThanEqual, boolean, bytes, resource.byte_offset);
+					return std::pair {avail, ge};
+				});
+			}
+			auto [entry, inserted] = bounds.raw_zero_soff_bounds.try_emplace(size.bytes, std::pair {0u, 0u});
+			if (inserted) {
+				entry->second = state.builder.InFunctionPrologue([&] {
+					const auto avail_ok = AndCondition(state, bounds.raw_ge_offset,
+					                                   Binary(state, spv::OpULessThanEqual, boolean,
+					                                          payload_bytes, bounds.raw_avail));
+					const auto max_off = Binary(state, spv::OpISub, u32, bounds.raw_avail, payload_bytes);
+					return std::pair {avail_ok, max_off};
+				});
+			}
+			const auto [avail_ok, max_offset] = entry->second;
+			const auto off_ok = offset == zero_u32
+			    ? avail_ok
+			    : AndCondition(state, avail_ok,
+			                   Binary(state, spv::OpULessThanEqual, boolean, offset, max_offset));
+			raw_in_bounds = payload_in_bounds != 0u ? AndCondition(state, payload_in_bounds, off_ok) : off_ok;
+		} else {
+			const auto available = Binary(state, spv::OpISub, u32, bytes, resource.byte_offset);
+			const auto after_soffset = Binary(state, spv::OpISub, u32, available, soffset);
+			const auto max_offset = Binary(state, spv::OpISub, u32, after_soffset, payload_bytes);
+			raw_in_bounds = AndCondition(state, payload_in_bounds, AndCondition(state,
+			    AndCondition(state, Binary(state, spv::OpUGreaterThanEqual, boolean, bytes, resource.byte_offset),
+			                 Binary(state, spv::OpULessThanEqual, boolean, soffset, available)),
+			    AndCondition(state, Binary(state, spv::OpULessThanEqual, boolean, payload_bytes, after_soffset),
+			                 Binary(state, spv::OpULessThanEqual, boolean, offset, max_offset))));
+		}
 		if (static_raw) return raw_in_bounds;
 	}
 	const auto bound_raw = [&](uint32_t ordinary) {
