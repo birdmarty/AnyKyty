@@ -10,10 +10,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <set>
 #include <string>
@@ -290,6 +292,7 @@ int DrawMeshLdsWgpPad() {
 	uint32_t                                   subgroup               = 0;
 	bool                                       has_amd_shader_info    = false;
 	bool                                       has_cache_control      = false;
+	bool                                       has_pipeline_binaries  = false;
 	bool                                       skipped_llvmpipe       = false;
 	bool                                       lacking_device_features = false;
 	std::string                                llvmpipe_info;
@@ -368,6 +371,18 @@ int DrawMeshLdsWgpPad() {
 		                      NeedsMeshLdsPadding(physical_props.vendorID, physical_props.deviceID, driver_props.driverID) &&
 		                      has_ext(VK_AMD_SHADER_INFO_EXTENSION_NAME);
 		has_cache_control   = v13_features.pipelineCreationCacheControl == VK_TRUE;
+		has_pipeline_binaries = false;
+		if (has_ext(VK_KHR_MAINTENANCE_5_EXTENSION_NAME) &&
+		    has_ext(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME)) {
+			vk::StructureChain<vk::PhysicalDeviceFeatures2,
+			                   vk::PhysicalDeviceMaintenance5FeaturesKHR,
+			                   vk::PhysicalDevicePipelineBinaryFeaturesKHR>
+			    binary_features;
+			candidate.getFeatures2(&binary_features.get<vk::PhysicalDeviceFeatures2>());
+			has_pipeline_binaries =
+			    binary_features.get<vk::PhysicalDeviceMaintenance5FeaturesKHR>().maintenance5 == VK_TRUE &&
+			    binary_features.get<vk::PhysicalDevicePipelineBinaryFeaturesKHR>().pipelineBinaries == VK_TRUE;
+		}
 		if (!software) break;
 	}
 	if (!physical) {
@@ -393,6 +408,10 @@ int DrawMeshLdsWgpPad() {
 	if (has_amd_shader_info) {
 		enabled_extensions.push_back(VK_AMD_SHADER_INFO_EXTENSION_NAME);
 	}
+	if (has_pipeline_binaries) {
+		enabled_extensions.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+		enabled_extensions.push_back(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
+	}
 	const float               priority = 1.0f;
 	vk::DeviceQueueCreateInfo queue_info;
 	queue_info.queueFamilyIndex = family;
@@ -405,6 +424,14 @@ int DrawMeshLdsWgpPad() {
 	depth_clip_control.depthClipControl = VK_TRUE;
 	vk::PhysicalDeviceDepthClipEnableFeaturesEXT  depth_clip_enable;
 	depth_clip_enable.depthClipEnable = VK_TRUE;
+	vk::PhysicalDeviceMaintenance5FeaturesKHR maintenance5_features;
+	maintenance5_features.maintenance5 = VK_TRUE;
+	vk::PhysicalDevicePipelineBinaryFeaturesKHR pipeline_binary_features;
+	pipeline_binary_features.pipelineBinaries = VK_TRUE;
+	if (has_pipeline_binaries) {
+		maintenance5_features.pNext = &pipeline_binary_features;
+		depth_clip_enable.pNext     = &maintenance5_features;
+	}
 	vk::PhysicalDeviceVulkan12Features v12_features;
 	v12_features.bufferDeviceAddress         = VK_TRUE;
 	v12_features.uniformBufferStandardLayout = VK_TRUE;
@@ -448,6 +475,8 @@ int DrawMeshLdsWgpPad() {
 	graphics.mesh_shader_enabled           = true;
 	graphics.mesh_shader_properties        = selected_mesh_props;
 	graphics.pipeline_cache_lookup_enabled = has_cache_control;
+	graphics.driver_id                     = driver.driverID;
+	graphics.compute_pipeline_binaries     = has_pipeline_binaries;
 	if (has_amd_shader_info) {
 		graphics.fn_get_shader_info =
 		    reinterpret_cast<PFN_vkGetShaderInfoAMD>(device.getProcAddr("vkGetShaderInfoAMD"));
@@ -592,6 +621,46 @@ int DrawMeshLdsWgpPad() {
 
 		check_lookup();
 		device.destroyPipelineCache(vk_cache);
+	}
+	if (graphics.fn_get_shader_info && has_pipeline_binaries) {
+		const auto bin_dir = std::filesystem::temp_directory_path() /
+		                     ("kyty_mesh_bin_" +
+		                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+		std::filesystem::create_directories(bin_dir);
+		struct BinDirGuard {
+			GraphicContext&       ctx;
+			std::filesystem::path dir;
+			~BinDirGuard() {
+				ctx.compute_pipeline_binary_directory.clear();
+				std::error_code ec;
+				std::filesystem::remove_all(dir, ec);
+			}
+		} guard {graphics, bin_dir};
+		graphics.compute_pipeline_binary_directory = bin_dir;
+		(void)ConsumePipelineBinarySaved();
+		vk::Pipeline bin_pipe1 = nullptr;
+		const auto   res1 = CreateGraphicsPipelineWhole(graphics, pipeline, key, stages, nullptr, {}, bin_pipe1);
+		Require(res1 == vk::Result::eSuccess && bin_pipe1,
+		        "mesh binary capture pipeline build failed: " + vk::to_string(res1));
+		Require(ConsumePipelineBinarySaved(), "mesh graphics pipeline binary was not saved to disk");
+		size_t bin_count = 0;
+		for (const auto& entry: std::filesystem::directory_iterator(bin_dir)) {
+			if (entry.path().extension() == ".bin") bin_count++;
+		}
+		Require(bin_count >= 1u, "mesh pipeline binary directory has no .bin files");
+		Require(QueryMeshLdsWgpPadDwords(graphics, bin_pipe1, mesh_mod) == 0u,
+		        "binary-captured padded mesh pipeline still unsafe");
+		device.destroyPipeline(bin_pipe1);
+
+		vk::Pipeline bin_pipe2 = nullptr;
+		const auto   res2 =
+		    CreateGraphicsPipelineWhole(graphics, pipeline, key, stages, nullptr,
+		                                vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired, bin_pipe2);
+		Require(res2 == vk::Result::eSuccess && bin_pipe2,
+		        "padded mesh pipeline did not restore from binary cache: " + vk::to_string(res2));
+		Require(QueryMeshLdsWgpPadDwords(graphics, bin_pipe2, mesh_mod) == 0u,
+		        "restored padded mesh pipeline still unsafe");
+		device.destroyPipeline(bin_pipe2);
 	}
 #endif
 

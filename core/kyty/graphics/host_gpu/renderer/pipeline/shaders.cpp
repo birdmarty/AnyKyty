@@ -1691,11 +1691,11 @@ std::optional<ComputeBinaryKey> BuildDeterministicPipelineKey(vk::Device device,
 	return builder.Finalize();
 }
 
-template <class CreateInfo>
+template <class CreateInfo, class VerifyFn = std::nullptr_t>
 std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphics, CreateInfo info,
                                                   ComputePipelineCacheMode cache_mode, vk::Pipeline& pipeline,
                                                   const char*& mode, const char* kind, bool allow_empty = false,
-                                                  uint64_t shader_hash = 0) {
+                                                  uint64_t shader_hash = 0, VerifyFn verify = nullptr) {
 	const auto device = graphics.device;
 	ShaderTls().last_pipeline_binary_hash = 0;
 	info.flags &= ~vk::PipelineCreateFlags(vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
@@ -1835,7 +1835,12 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 		ReportComputeCompileDefect(graphics, shader_hash);
 	}
 	DriverClock::duration elapsed {};
-	const auto result = TimeDriverCall([&] { return MemoryTelemetry::Create(device, nullptr, capture, pipeline); }, elapsed);
+	auto result = TimeDriverCall([&] { return MemoryTelemetry::Create(device, nullptr, capture, pipeline); }, elapsed);
+	if constexpr (!std::is_same_v<VerifyFn, std::nullptr_t>) {
+		if (result == vk::Result::eSuccess && pipeline) {
+			result = verify(capture, pipeline);
+		}
+	}
 	if (result != vk::Result::eSuccess || !pipeline) {
 		if (pipeline) {
 			MemoryTelemetry::Destroy(device, pipeline);
@@ -2613,15 +2618,23 @@ public:
 		for (const auto* stage: m_stages) {
 			ShaderTls().driver_creation.words += stage != nullptr ? stage->spirv_words : 0;
 		}
-		const bool use_binary =
-		    PipelineBinariesUsable(m_graphics) && !(m_graphics.fn_get_shader_info && mesh && m_stages[3]);
+		const bool use_binary = PipelineBinariesUsable(m_graphics);
 		if (use_binary) {
 			const char* mode = "none";
 			pipeline_info.flags = flags;
 			const auto cache_mode = probe    ? ComputePipelineCacheMode::Probe
 			                        : lookup ? ComputePipelineCacheMode::Lookup
 			                                 : ComputePipelineCacheMode::Full;
-			const auto binary = CreatePipelineWithBinary(m_graphics, pipeline_info, cache_mode, out, mode, "graphics");
+			const auto pad_mesh = [&](const vk::GraphicsPipelineCreateInfo& create_info, vk::Pipeline& created) {
+				if (!(m_graphics.fn_get_shader_info && mesh && m_stages[3])) {
+					return vk::Result::eSuccess;
+				}
+				return PadMeshPipeline(m_graphics, *m_stages[0], shader_stages[0], nullptr, create_info, created,
+				                       m_key.static_params.mesh_layer_base,
+				                       m_key.static_params.mesh_layer_count);
+			};
+			const auto binary = CreatePipelineWithBinary(m_graphics, pipeline_info, cache_mode, out, mode, "graphics",
+			                                             false, 0, pad_mesh);
 			if (probe) return binary.value_or(vk::Result::ePipelineCompileRequired);
 			if (binary) {
 				m_restored = std::string_view(mode) == "binary";
