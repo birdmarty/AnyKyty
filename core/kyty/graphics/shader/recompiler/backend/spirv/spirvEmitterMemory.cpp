@@ -1511,12 +1511,14 @@ uint32_t LastLaneValueOfSharedAddress(EmitterState& state, uint32_t index, uint3
 }
 
 void StoreWordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
-                       const MemoryResourceAccess& resource, uint32_t data, BufferAddressArgs args = {}) {
+                       const MemoryResourceAccess& resource, uint32_t data, BufferAddressArgs args = {},
+                       uint32_t active = 0u) {
 	if (resource.object_pointer == 0u) return;
 	const auto index = DwordIndex(ctx, inst, mem, resource.byte_offset, args);
 	const auto in_bounds = BufferIndexInBounds(ctx, inst, mem, resource,
 	    StorageBufferElementInBounds(ctx.state, mem, resource, index), {.bytes = 4u}, args);
-	EmitIfCondition(ctx.state, in_bounds, [&]() {
+	const auto guard = active != 0u ? AndCondition(ctx.state, active, in_bounds) : in_bounds;
+	EmitIfCondition(ctx.state, guard, [&]() {
 		StoreWordInBounds(ctx, resource, index,
 		                  resource.kind == IR::ResourceKind::Lds && ctx.state.lds_last_lane_stores
 		                      ? LastLaneValueOfSharedAddress(ctx.state, index, data)
@@ -1558,6 +1560,16 @@ void StoreWord(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInfo mem) 
 			return;
 		}
 	}
+	const bool direct = mem.kind != IR::ResourceKind::Buffer ||
+	                    (mem.resource < ctx.state.program.info.buffers.size() &&
+	                     ctx.state.program.info.buffers[mem.resource].indirect_root != mem.resource);
+	if (direct) {
+		EmitBufferAccess(ctx, inst, mem, 0u, [&](const auto& selected, const auto& resource) {
+			StoreWordPrepared(ctx, inst, selected, resource, ctx.Arg(inst, inst.NumArgs() - 2), {},
+			                  ctx.Arg(inst, inst.NumArgs() - 1));
+		});
+		return;
+	}
 	EmitIfCondition(ctx.state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
 		EmitBufferAccess(ctx, inst, mem, 0u, [&](const auto& selected, const auto& resource) {
 			StoreWordPrepared(ctx, inst, selected, resource, ctx.Arg(inst, inst.NumArgs() - 2));
@@ -1568,23 +1580,21 @@ void StoreWord(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInfo mem) 
 template <typename Fn>
 uint32_t EmitAtomicAccess(ValueEmitContext& ctx, const IR::Inst& inst,
                           const IR::MemoryInfo& mem, Fn&& operation) {
-	return EmitValueOrZeroIfCondition(ctx.state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
-		auto index = DwordIndex(ctx, inst, mem);
-		if (mem.kind == IR::ResourceKind::Lds || mem.kind == IR::ResourceKind::Gds) {
-			index = Binary(ctx.state, spv::OpBitwiseAnd, TypeU32(ctx.state), index,
-			               ConstantU32(ctx.state, 0x3fffu));
+	const auto active = ctx.Arg(inst, inst.NumArgs() - 1);
+	auto index = DwordIndex(ctx, inst, mem);
+	if (mem.kind == IR::ResourceKind::Lds || mem.kind == IR::ResourceKind::Gds) {
+		index = Binary(ctx.state, spv::OpBitwiseAnd, TypeU32(ctx.state), index,
+		               ConstantU32(ctx.state, 0x3fffu));
+	}
+	const auto resource = PrepareMemoryResourceAccess(ctx.state, mem);
+	const auto in_bounds = BufferIndexInBounds(
+	    ctx, inst, mem, resource, EmitMemoryElementInBounds(ctx.state, resource, index), {.bytes = 4u});
+	return EmitValueOrZeroIfCondition(ctx.state, AndCondition(ctx.state, active, in_bounds), [&]() {
+		const auto pointer = EmitMemoryElementPointer(ctx.state, resource, index);
+		if (ctx.state.split_hints != nullptr && ctx.state.unordered_update && mem.kind == IR::ResourceKind::Lds) {
+			ctx.state.split_hints->unordered_updates.emplace_back(pointer, *ctx.state.unordered_update);
 		}
-		const auto resource = PrepareMemoryResourceAccess(ctx.state, mem);
-		return EmitValueOrZeroIfCondition(
-		    ctx.state, BufferIndexInBounds(ctx, inst, mem, resource,
-		        EmitMemoryElementInBounds(ctx.state, resource, index),
-		        {.bytes = 4u}), [&]() {
-			    const auto pointer = EmitMemoryElementPointer(ctx.state, resource, index);
-			    if (ctx.state.split_hints != nullptr && ctx.state.unordered_update && mem.kind == IR::ResourceKind::Lds) {
-				    ctx.state.split_hints->unordered_updates.emplace_back(pointer, *ctx.state.unordered_update);
-			    }
-			    return operation(pointer);
-		    });
+		return operation(pointer);
 	});
 }
 
@@ -3362,8 +3372,30 @@ void StoreBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t component
 			return;
 		}
 	}
-	EmitIfCondition(state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
-		const auto composite = ctx.Arg(inst, inst.NumArgs() - 2);
+	const auto active = ctx.Arg(inst, inst.NumArgs() - 1);
+	const auto composite = ctx.Arg(inst, inst.NumArgs() - 2);
+	const bool direct_raw =
+	    (mem.kind != IR::ResourceKind::Buffer ||
+	     (mem.resource < state.program.info.buffers.size() &&
+	      state.program.info.buffers[mem.resource].indirect_root != mem.resource)) &&
+	    (!mem.formatted || Format::GetFormatInfo(BufferFormat(ctx, mem)).type == Format::ComponentType::Unknown) &&
+	    !UsesLiveFormat(state, mem) &&
+	    !UsesRuntimeFormat(state, mem) &&
+	    !mem.IsCoherentBufferPairStore(inst.GetOpcode());
+	if (direct_raw) {
+		EmitBufferAccess(ctx, inst, mem, 0u, [&](const auto& selected, const auto& resource) {
+			for (uint32_t component = 0; component < components; component++) {
+				auto data = composite;
+				if (components != 1u) {
+					data = state.builder.AllocateId();
+					state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), data, composite, component);
+				}
+				StoreWordPrepared(ctx, inst, RebaseRawComponent(selected, component), resource, data, {}, active);
+			}
+		});
+		return;
+	}
+	EmitIfCondition(state, active, [&]() {
 		EmitBufferAccess(ctx, inst, mem, 0u, [&](const auto& selected, const auto& resource) {
 			const auto info = Format::GetFormatInfo(
 			    selected.formatted ? BufferFormat(ctx, selected) : Prospero::BufferFormat::kInvalid);
@@ -3432,22 +3464,21 @@ uint32_t LoadWideShared(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t co
 
 void StoreWideShared(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t components) {
 	auto& state = ctx.state;
-	EmitIfCondition(state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
-		const auto mem      = ctx.Memory(inst);
-		const auto resource = PrepareMemoryResourceAccess(state, mem);
-		const auto base     = ByteAddress(ctx, inst, mem);
-		for (uint32_t component = 0; component < components; component++) {
-			const auto address = component == 0u ? base
-			                                     : Binary(state, spv::OpIAdd, TypeU32(state), base,
-			                                              ConstantU32(state, component * 4u));
-			const auto index = Binary(state, spv::OpShiftRightLogical, TypeU32(state), address,
-			                              ConstantU32(state, 2));
-			EmitIfCondition(state, EmitMemoryElementInBounds(state, resource, index),
-			                [&]() {
-				                StoreWordInBounds(ctx, resource, index, ctx.Arg(inst, component + 1u));
-			                });
-		}
-	});
+	const auto active = ctx.Arg(inst, inst.NumArgs() - 1);
+	const auto mem      = ctx.Memory(inst);
+	const auto resource = PrepareMemoryResourceAccess(state, mem);
+	const auto base     = ByteAddress(ctx, inst, mem);
+	for (uint32_t component = 0; component < components; component++) {
+		const auto address = component == 0u ? base
+		                                     : Binary(state, spv::OpIAdd, TypeU32(state), base,
+		                                              ConstantU32(state, component * 4u));
+		const auto index = Binary(state, spv::OpShiftRightLogical, TypeU32(state), address,
+		                              ConstantU32(state, 2));
+		EmitIfCondition(state, AndCondition(state, active, EmitMemoryElementInBounds(state, resource, index)),
+		                [&]() {
+			                StoreWordInBounds(ctx, resource, index, ctx.Arg(inst, component + 1u));
+		                });
+	}
 }
 
 struct IndirectFormatTable {

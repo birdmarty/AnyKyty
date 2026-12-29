@@ -2391,6 +2391,66 @@ void CheckDirectImageHeapUniformIndexing() {
 	}
 }
 
+void CheckMergedStoreAndAtomicGuards() {
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	const std::vector<uint32_t> plan_user_data(16, 0u);
+	const std::vector<uint32_t> code {
+	    0x7da40080u, 0x877e7e6au, 0x34020082u, 0x7e040281u,
+	    0xe0701000u, 0x80000201u, 0xe0c81000u, 0x80000201u,
+	    0xbf810000u};
+	std::array<uint32_t, 16> user {};
+	user[0] = static_cast<uint32_t>(TextureA);
+	user[1] = static_cast<uint32_t>(TextureA >> 32u) & 0xffffu;
+	user[2] = 512u;
+	user[3] = 0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u);
+
+	auto profile                 = Recompiler::Spirv::DefaultProfile;
+	profile.robust_buffer_access = false;
+	Recompiler::CompileOptions options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = 64;
+	options.shader_hash        = 0x51a9u;
+	options.dump_ir            = false;
+	options.profile            = &profile;
+	options.user_data          = plan_user_data;
+	options.input_info.compute = &info;
+	const auto source          = Recompiler::PrepareShaderSource(code, options);
+	auto       translated      = Recompiler::TranslateProgram(source.decoded, options);
+	const auto plan            = IR::ExtractResourcePlan(translated.program);
+	const IR::SrtRuntime runtime {.user_data = user, .runtime_compute_buffer_addresses = true};
+	IR::ResourceSnapshot     snapshot;
+	IR::ResourceSpecialization specialization;
+	Check(IR::MaterializeResources(plan, runtime, snapshot, specialization),
+	      "merged store/atomic guards: buffer materializes");
+	const auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0);
+	Check(!compiled.spirv.empty(), "merged store/atomic guards: module compiles");
+	if (compiled.spirv.empty()) return;
+	bool       valid = false;
+	const auto msg   = ValidationMessages(compiled.spirv, valid);
+	Check(valid, "merged store/atomic guards: module validates: " + msg);
+	size_t branches = 0u;
+	size_t stores   = 0u;
+	size_t atomics  = 0u;
+	for (const auto& inst: Parse(compiled.spirv)) {
+		branches += inst.op == spv::OpBranchConditional ? 1u : 0u;
+		stores += inst.op == spv::OpStore ? 1u : 0u;
+		atomics += inst.op == spv::OpAtomicIAdd ? 1u : 0u;
+	}
+	Check(stores >= 1u && atomics >= 1u,
+	      "merged store/atomic guards: emits buffer store and atomic add");
+	Check(branches <= 3u,
+	      "merged store/atomic guards: merges active and bounds checks into one branch each (got " +
+	          std::to_string(branches) + ")");
+	std::printf("%s: merged store/atomic guards: branches=%zu stores=%zu atomics=%zu\n",
+	            g_name, branches, stores, atomics);
+}
+
 }
 
 int main() {
@@ -2422,6 +2482,7 @@ int main() {
 		CheckLiveFormattedOutliningStoreBeforeLoadSameBinding();
 		CheckDirectImageHeapEntryPreload();
 		CheckDirectImageHeapUniformIndexing();
+		CheckMergedStoreAndAtomicGuards();
 	} catch (const std::exception& error) {
 		Check(false, std::string("stopped: ") + error.what());
 	}
