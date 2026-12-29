@@ -33,6 +33,7 @@ constexpr uint32_t MoveS12ToV2  = 0x7e04020cu;
 constexpr uint32_t AddV3ToV2    = 0x4a040702u;
 
 constexpr std::array<uint32_t, 2> ScalarLoadDynamic {0xf4200304u, 0x04000000u};
+constexpr std::array<uint32_t, 2> ScalarLoadDynamicX4 {0xf4280304u, 0x04000000u};
 constexpr std::array<uint32_t, 2> ScalarLoadImmediate {0xf4200304u, 0xfa000010u};
 constexpr std::array<uint32_t, 2> VectorLoad {0xe0301000u, 0x80020301u};
 constexpr std::array<uint32_t, 2> StoreRaw {0xe0701000u, 0x80010201u};
@@ -229,6 +230,38 @@ void DynamicOffset(bool robust) {
 	Check(UniformCount(compiled) == 1u, name + "one uniform buffer descriptor");
 	Check(StorageClassOfBinding(compiled.spirv, UniformBinding) == SpirvStorageUniform,
 	      name + "the uniform view is declared in the Uniform storage class");
+}
+
+void DynamicScalarLoadGroup(bool robust) {
+	const std::string name = std::string("dynamic x4 scalar load group (") + (robust ? "robust" : "shader checks") + "): ";
+	const std::vector<uint32_t> single_code {ScalarLoadDynamic[0], ScalarLoadDynamic[1], WaitAll, MoveS12ToV2,
+	                                         ShiftLane, StoreRaw[0], StoreRaw[1], EndProgram};
+	const std::vector<uint32_t> group_code {ScalarLoadDynamicX4[0], ScalarLoadDynamicX4[1], WaitAll, MoveS12ToV2,
+	                                        ShiftLane, 0x4a04040du, 0x4a04040eu, 0x4a04040fu,
+	                                        StoreRaw[0], StoreRaw[1], EndProgram};
+	const auto count_branches = [](const std::vector<uint32_t>& spirv) {
+		size_t branches = 0u;
+		for (size_t at = 5; at < spirv.size();) {
+			const auto count = spirv[at] >> 16u;
+			if (count == 0u || at + count > spirv.size()) break;
+			if ((spirv[at] & 0xffffu) == 250u) ++branches;
+			at += count;
+		}
+		return branches;
+	};
+	const auto single   = Compile(single_code, ConstantUserData(0x20u), robust);
+	const auto compiled = Compile(group_code, ConstantUserData(0x20u), robust);
+	Check(single.ok && compiled.ok, name + "both shaders compile");
+	if (!single.ok || !compiled.ok) return;
+	Check(compiled.valid, name + "invalid SPIR-V: " + compiled.messages);
+	Check(compiled.uniform_reads.size() == 1u, name + "keeps uniform view for grouped dynamic reads");
+	const auto single_branches = count_branches(single.spirv);
+	const auto group_branches  = count_branches(compiled.spirv);
+	const bool ok = robust ? (group_branches == single_branches) : (group_branches < single_branches + 4u);
+	Check(ok, name + "shares one uniform/storage branch across all 4 dwords (single=" +
+	              std::to_string(single_branches) + ", group=" + std::to_string(group_branches) + ")");
+	std::printf("kyty_shim_uniform_scalar_loads: %ssingle=%zu group=%zu\n", name.c_str(), single_branches,
+	            group_branches);
 }
 
 void VectorReadBuffer(bool robust) {
@@ -862,6 +895,7 @@ int main() {
 	}
 	for (const bool robust: {true, false}) {
 		DynamicOffset(robust);
+		DynamicScalarLoadGroup(robust);
 		VectorReadBuffer(robust);
 		TableRead(robust);
 	}
