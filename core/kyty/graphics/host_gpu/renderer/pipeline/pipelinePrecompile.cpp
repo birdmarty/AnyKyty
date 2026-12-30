@@ -512,16 +512,14 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 	};
 #if defined(ANYPS5_KYTY)
 	Clock::time_point next_heap_check {};
-#if defined(__GLIBC__)
 	struct SavedRelease {
-		Clock::time_point logged = Clock::now();
+		Clock::time_point logged    = Clock::now();
 		size_t            libraries = 0;
 		uint32_t          trims     = 0;
 		Clock::duration   trim_time {};
 		uint64_t          returned  = 0;
 		uint64_t          rss       = 0;
 	} saved_release;
-#endif
 	Clock::time_point stats_logged = Clock::now();
 	Clock::time_point shader_wait_logged;
 #endif
@@ -536,7 +534,6 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 		constexpr uint64_t PipelineTrimBytes = 300ull << 20u;
 		const bool         pipeline_pressure = m_graphics.DriverPipelineBytes() >= PipelineTrimBytes;
 		if (Clock::now() >= next_heap_check) {
-#if defined(__GLIBC__)
 			if (m_retention == PipelineRetention::ReleaseSaved) {
 				next_heap_check = Clock::now() + std::chrono::seconds(pipeline_pressure ? 2 : 5);
 				if (vram_pressure || pipeline_pressure) {
@@ -548,11 +545,8 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 				}
 				if (m_libraries != nullptr) {
 					saved_release.libraries += m_libraries->ReleaseUnused(Clock::duration::zero(), false);
-					if (vram_pressure || pipeline_pressure) {
-						const auto idle = pipeline_pressure ? std::chrono::seconds(5) : std::chrono::seconds(15);
-						saved_release.libraries += m_libraries->ReleaseUnused(idle, false);
-					}
 				}
+#if defined(__GLIBC__)
 				const auto trim_start = Clock::now();
 				const auto trim       = Common::TrimUnusedHeap();
 				saved_release.trim_time += Clock::now() - trim_start;
@@ -561,21 +555,27 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 					saved_release.returned += trim->rss_before - std::min(trim->rss_before, trim->rss_after);
 					saved_release.rss = trim->rss_after;
 				}
+#endif
 				if (Clock::now() - saved_release.logged >= std::chrono::minutes(1)) {
-					if (saved_release.libraries != 0 || saved_release.trims != 0) {
+					if (saved_release.libraries != 0 || saved_release.trims != 0 ||
+					    (m_spill != nullptr && m_spill->Bytes() != 0)) {
 						const auto gib = [](uint64_t bytes) { return static_cast<double>(bytes) / static_cast<double>(1ull << 30); };
-						PrecompileLog("[kyty-heap-trim] last minute: released {} pipeline libraries once built, {} heap trims "
-						              "returned {:.2f} GiB in {:.0f} ms, resident {:.2f} GiB after the last trim, {:.2f} GiB of "
-						              "SPIR-V spilled",
-						              saved_release.libraries, saved_release.trims, gib(saved_release.returned),
-						              std::chrono::duration<double, std::milli>(saved_release.trim_time).count(),
-						              gib(saved_release.rss), gib(m_spill != nullptr ? m_spill->Bytes() : 0));
+						if (saved_release.trims != 0) {
+							PrecompileLog("[kyty-heap-trim] last minute: released {} pipeline libraries once built, {} heap trims "
+							              "returned {:.2f} GiB in {:.0f} ms, resident {:.2f} GiB after the last trim, {:.2f} GiB of "
+							              "SPIR-V spilled",
+							              saved_release.libraries, saved_release.trims, gib(saved_release.returned),
+							              std::chrono::duration<double, std::milli>(saved_release.trim_time).count(),
+							              gib(saved_release.rss), gib(m_spill != nullptr ? m_spill->Bytes() : 0));
+						} else {
+							PrecompileLog("[kyty-heap-trim] last minute: released {} pipeline libraries once built, {:.2f} GiB of "
+							              "SPIR-V spilled",
+							              saved_release.libraries, gib(m_spill != nullptr ? m_spill->Bytes() : 0));
+						}
 					}
 					saved_release = {};
 				}
-			} else
-#endif
-			{
+			} else {
 				next_heap_check    = Clock::now() + std::chrono::seconds(pipeline_pressure ? 2 : 5);
 				bool host_pressure = false;
 #if defined(__GLIBC__)

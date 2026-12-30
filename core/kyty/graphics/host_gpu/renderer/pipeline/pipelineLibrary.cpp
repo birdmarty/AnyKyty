@@ -627,61 +627,80 @@ bool PipelineLibraries::Linkable(const GraphicsPipelineKey& key, const Stages& s
 	return fragment_ready && pre_rasterization_ready;
 }
 
-bool PipelineLibraries::BuildRecorded(const std::shared_ptr<Library>& library, const std::string& key, bool compile,
-                                      bool* built) {
-	if (built != nullptr) {
-		*built = false;
-	}
-	{
-		std::unique_lock lock(m_mutex);
-		m_done.wait(lock, [&] { return library->state != Library::State::Building; });
-		if (library->state != Library::State::Queued) {
-			if (built != nullptr) {
-				*built = (library->state == Library::State::Ready);
-			}
-			return true;
-		}
-		if (!compile && library->cache_missed) {
-			return false;
-		}
-		library->state     = Library::State::Building;
-		library->restoring = !compile;
-	}
-	if (!Build(library, compile ? BuildMode::RecordedCompile : BuildMode::RecordedCached)) {
-		if (built != nullptr) {
-			*built = false;
-		}
-		return compile;
-	}
-	if (built != nullptr) {
-		*built = true;
-	}
+void PipelineLibraries::ReleaseRecorded(const std::shared_ptr<Library>& library, const std::string& key) {
 	BuiltGraphicsPipelineLibrary released;
-	const bool                   vram_pressure = m_graphics.CanReportMemoryUsage() && [&] {
+	const bool                   release_saved = m_cache.m_retention == PipelineRetention::ReleaseSaved;
+	const bool                   vram_pressure = !release_saved && m_graphics.CanReportMemoryUsage() && [&] {
 		const auto local = m_graphics.GetLocalMemoryUsage();
 		return local.target != 0 && local.usage > local.target;
 	}();
 	{
 		std::lock_guard lock(m_mutex);
-		if (!library->recorded || library->kept || library->linked) {
-			return true;
+		if (!library->recorded || library->kept || library->linked || library->state != Library::State::Ready) {
+			return;
 		}
-		if (!vram_pressure && m_recorded_kept < RecordedKept) {
+		if (!release_saved && !vram_pressure && m_recorded_kept < RecordedKept) {
 			library->kept = true;
 			m_recorded_kept++;
-			return true;
+			return;
 		}
 		auto&      part  = m_parts[static_cast<uint32_t>(library->part)];
 		const auto found = part.find(key);
 		if (found == part.end() || found->second != library || library.use_count() > 2) {
-			return true;
+			return;
 		}
 		released       = std::exchange(library->result, {});
-		library->state  = Library::State::Failed;
+		library->state = Library::State::Failed;
 		part.erase(found);
 	}
 	DestroyLibrary(m_graphics.device, released);
-	m_recorded_over.fetch_add(1, std::memory_order_relaxed);
+	if (release_saved) {
+		m_released.fetch_add(1, std::memory_order_relaxed);
+	} else {
+		m_recorded_over.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+
+bool PipelineLibraries::BuildRecorded(const std::shared_ptr<Library>& library, const std::string& key, bool compile,
+                                      bool* built, bool release_now) {
+	if (built != nullptr) {
+		*built = false;
+	}
+	bool ready = false;
+	{
+		std::unique_lock lock(m_mutex);
+		m_done.wait(lock, [&] { return library->state != Library::State::Building; });
+		if (library->state != Library::State::Queued) {
+			ready = (library->state == Library::State::Ready);
+			if (built != nullptr) {
+				*built = ready;
+			}
+			if (!ready || !release_now || m_cache.m_retention != PipelineRetention::ReleaseSaved) {
+				return true;
+			}
+		} else {
+			if (!compile && library->cache_missed) {
+				return false;
+			}
+			library->state     = Library::State::Building;
+			library->restoring = !compile;
+		}
+	}
+	if (!ready) {
+		if (!Build(library, compile ? BuildMode::RecordedCompile : BuildMode::RecordedCached)) {
+			if (built != nullptr) {
+				*built = false;
+			}
+			return compile;
+		}
+		if (built != nullptr) {
+			*built = true;
+		}
+	}
+	if (!release_now && m_cache.m_retention == PipelineRetention::ReleaseSaved) {
+		return true;
+	}
+	ReleaseRecorded(library, key);
 	return true;
 }
 
@@ -693,18 +712,31 @@ bool PipelineLibraries::PrepareRecorded(const GraphicsPipelineKey& key, const St
 	if (!layouts.Valid()) {
 		return true;
 	}
-	bool done = true;
-	const auto prepare = [&](PipelineLibraryPart part) {
+	const bool                                                    defer_release =
+	    !compile && m_cache.m_retention == PipelineRetention::ReleaseSaved;
+	bool                                                          done = true;
+	std::vector<std::pair<std::shared_ptr<Library>, std::string>> deferred;
+	const auto                                                    prepare = [&](PipelineLibraryPart part) {
 		auto       part_key = LibraryPartKey(part, key, stages, layouts.Of(part));
 		const auto library =
 		    Request(part, std::string(part_key), key, stages, false, layouts.Of(part), false, Origin::Recorded);
-		done = BuildRecorded(library, part_key, compile) && done;
+		bool       built = false;
+		const bool ok    = BuildRecorded(library, part_key, compile, &built, !defer_release);
+		if (defer_release && ok && built) {
+			deferred.emplace_back(library, std::move(part_key));
+		}
+		done = ok && done;
 	};
 	prepare(PipelineLibraryPart::FragmentShader);
 	prepare(PipelineLibraryPart::PreRasterization);
 	if (m_cache.m_retention == PipelineRetention::ReleaseSaved && PipelineBinariesUsable(m_graphics)) {
 		if (stages[0]->info.stage != ShaderType::Mesh) prepare(PipelineLibraryPart::VertexInput);
 		prepare(PipelineLibraryPart::FragmentOutput);
+	}
+	if (done && !deferred.empty()) {
+		for (const auto& [library, part_key]: deferred) {
+			ReleaseRecorded(library, part_key);
+		}
 	}
 	return done;
 }
