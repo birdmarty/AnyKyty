@@ -1679,11 +1679,16 @@ private:
 	void SaveManifestRecording();
 	void RecordManifestModuleForTest(const std::filesystem::path& path, ManifestModule module);
 	void SeedRegistrationQueueForTest(uint32_t compiled_count, bool hold_startup);
+	[[nodiscard]] bool WarmWholeGraphicsCacheForTest(const GraphicsPipelineKey& key,
+	                                                 const std::array<const ShaderModule*, 4>& stages);
+	[[nodiscard]] uint32_t RestoredStageLibrariesForTest() const;
+	[[nodiscard]] uint32_t StageLibrariesDoneForTest() const;
 	struct ManifestBacklog {
 		uint32_t modules         = 0;
 		uint32_t compute_modules = 0;
 		uint32_t pipelines       = 0;
 		uint32_t running         = 0;
+		uint32_t running_work    = 0;
 		bool     scanning        = false;
 		uint32_t startup_total   = 0;
 		uint32_t startup_done    = 0;
