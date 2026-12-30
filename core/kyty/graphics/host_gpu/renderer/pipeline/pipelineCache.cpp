@@ -4591,7 +4591,8 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 				hint_entry = exact_entry;
 			}
 			if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-				if (hint_entry == m_program_cache.end() || !ahead.translate_only) {
+				if ((hint_entry == m_program_cache.end() || !ahead.translate_only) &&
+				    m_has_generic_graphics.load(std::memory_order_relaxed)) {
 					generic_entry = FindGenericGraphicsProgram(m_program_cache, base_key);
 					if (generic_entry != m_program_cache.end()) {
 						generic_mod = generic_entry->second.GenericModule(push_data_cursor);
@@ -4705,8 +4706,8 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 		}
 	}
 
-	const auto try_resolve_stage = [&](ProgramKey key, bool allow_queue, bool allow_generic,
-	                                   const PreloadedStage* cached = nullptr)
+	const auto try_resolve_stage = [&](ProgramKey& key, bool allow_queue, bool allow_generic,
+	                                   PreloadedStage* cached = nullptr)
 	    KYTY_NO_THREAD_SAFETY_ANALYSIS -> const ShaderModule* {
 		Program*            program        = nullptr;
 		const ShaderModule* generic        = nullptr;
@@ -4732,20 +4733,22 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 					ahead.reads.Fail(refusal);
 					return nullptr;
 				}
-				generic   = cached->generic_module;
-				program   = cached->generic_program;
-				call_plan = cached->generic_plan;
+				generic                 = cached->generic_module;
+				program                 = cached->generic_program;
+				call_plan               = std::move(cached->generic_plan);
+				cached->generic_program = nullptr;
 			} else {
 				if (cached->refusal != AheadRefusal::None) {
 					ahead.reads.Fail(cached->refusal);
 					return nullptr;
 				}
-				program        = cached->program;
-				exact_heap_mod = cached->exact_heap_module;
-				has_calls      = cached->has_calls;
-				call_snapshot  = cached->call_snapshot;
-				call_snapshots = cached->call_snapshots;
-				call_plan      = cached->call_plan;
+				program         = cached->program;
+				exact_heap_mod  = cached->exact_heap_module;
+				has_calls       = cached->has_calls;
+				call_snapshot   = std::move(cached->call_snapshot);
+				call_snapshots  = std::move(cached->call_snapshots);
+				call_plan       = std::move(cached->call_plan);
+				cached->program = nullptr;
 			}
 		} else {
 			const ProgramLockMaybe lock(m_program_lock, unlocked);
@@ -5117,7 +5120,7 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 		return &*module;
 	};
 
-	const auto try_resolve = [&](ProgramKey key, bool allow_queue, const PreloadedStage* cached = nullptr)
+	const auto try_resolve = [&](ProgramKey& key, bool allow_queue, PreloadedStage* cached = nullptr)
 	    KYTY_NO_THREAD_SAFETY_ANALYSIS -> const ShaderModule* {
 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 			return try_resolve_stage(key, allow_queue, false, cached);
@@ -5134,7 +5137,9 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 			} else {
 				const ProgramLockMaybe lock(m_program_lock, unlocked);
 				const auto             exact_entry   = m_program_cache.find(key);
-				const auto             generic_entry = FindGenericGraphicsProgram(m_program_cache, key);
+				const auto             generic_entry = m_has_generic_graphics.load(std::memory_order_relaxed)
+				                                           ? FindGenericGraphicsProgram(m_program_cache, key)
+				                                           : m_program_cache.end();
 				const auto*            generic_mod =
 				    generic_entry != m_program_cache.end() ? generic_entry->second.GenericModule(push_data_cursor) : nullptr;
 				has_generic   = generic_mod != nullptr;
@@ -5172,7 +5177,7 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 				if (const auto* exact = try_resolve_stage(key, allow_queue && queue_exact, false, cached)) {
 					return exact;
 				}
-				if (exact_heap) {
+				if (exact_heap || !has_generic) {
 					return nullptr;
 				}
 				if (has_generic) {
@@ -5196,9 +5201,10 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	};
 
 	if (permanent_samplers) {
-		return try_resolve(WithRuntimeSamplers(base_key), true);
+		auto sampler_key = WithRuntimeSamplers(base_key);
+		return try_resolve(sampler_key, true);
 	}
-	const auto try_hint = [&](const ProgramKey& hint_key) -> const ShaderModule* {
+	const auto try_hint = [&](ProgramKey hint_key) -> const ShaderModule* {
 		const auto     reads_cp     = ahead.reads.SaveCheckpoint();
 		const uint32_t saved_stages = ahead.stages;
 		const uint32_t saved_cursor = push_data_cursor;
