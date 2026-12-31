@@ -211,7 +211,7 @@ uint32_t BufferByteAddress(ValueEmitContext& ctx, const IR::Inst& inst, const IR
 	auto       voffset = args.index != 0u ? args.voffset : ctx.Arg(inst, 2);
 	const auto soffset = args.index != 0u ? args.soffset : ctx.Arg(inst, 3);
 	uint32_t   immediate = mem.offset;
-	if (args.dynamic_offset != 0u) {
+	if (args.dynamic_offset != 0u && args.dynamic_offset != ConstantU32(state, 0u)) {
 		voffset   = Binary(state, spv::OpIAdd, TypeU32(state), voffset, args.dynamic_offset);
 		immediate = 0u;
 	}
@@ -2723,6 +2723,7 @@ constexpr uint32_t LiveFormatCount = static_cast<uint32_t>(Prospero::BufferForma
 void PopulateLiveFormatOutputs(EmitterState& state, uint32_t binding, EmitterState::LiveFormat& live,
                                uint32_t output_count = 4u) {
 	const auto u32 = TypeU32(state);
+	const auto f32 = TypeF32(state);
 	const auto u4 = TypeU32Vector(state, 4);
 	const auto b = TypeBool(state);
 	const auto constant = [&](uint32_t value) { return ConstantU32(state, value); };
@@ -2739,14 +2740,23 @@ void PopulateLiveFormatOutputs(EmitterState& state, uint32_t binding, EmitterSta
 		const auto packed = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpLoad, u4, packed, pointer);
 		const auto meta = ExtractU32(state, packed, 0);
+		const auto pre  = ExtractU32(state, packed, 3);
 		live.entry[output] = meta;
-		live.denom[output] = ExtractU32(state, packed, 1);
-		live.inv[output] = ExtractU32(state, packed, 2);
-		const auto flag = [&](uint32_t offset) {
-			return Binary(state, spv::OpINotEqual, b, EmitBitFieldUExtract(state, meta, constant(offset), constant(1)), constant(0));
+		live.denom[output] = Unary(state, spv::OpBitcast, f32, ExtractU32(state, packed, 1));
+		live.inv[output]   = Unary(state, spv::OpBitcast, f32, ExtractU32(state, packed, 2));
+		live.lshift[output]     = EmitBitFieldUExtract(state, pre, constant(0u), constant(6u));
+		live.right[output]      = EmitBitFieldUExtract(state, pre, constant(6u), constant(6u));
+		live.half_shift[output] = EmitBitFieldUExtract(state, pre, constant(12u), constant(3u));
+		const auto pre_flag = [&](uint32_t bit) {
+			return Binary(state, spv::OpINotEqual, b, EmitBitFieldUExtract(state, pre, constant(bit), constant(1u)), constant(0u));
 		};
-		const auto unknown = flag(16u);
-		const auto one = Select(state, u32, flag(15u), constant(1), constant(0x3f800000u));
+		live.is_signed[output]  = pre_flag(16u);
+		live.is_norm[output]    = pre_flag(17u);
+		live.is_fp16[output]    = pre_flag(18u);
+		live.clamp_neg1[output] = pre_flag(19u);
+		const auto integer_one  = pre_flag(20u);
+		const auto unknown      = pre_flag(21u);
+		const auto one = Select(state, u32, integer_one, constant(1), constant(0x3f800000u));
 		const auto fixed = Select(state, u32, Binary(state, spv::OpIEqual, b, selector, constant(1)), one, constant(0));
 		live.constant[output] = Select(state, u32, unknown, constant(0), fixed);
 		live.convert[output] = AndCondition(state, Unary(state, spv::OpLogicalNot, b, unknown),
@@ -2811,13 +2821,14 @@ LiveStoreFields LiveFormatStoreFields(EmitterState& state, const EmitterState::L
 
 uint32_t LoadLiveFormatted(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
                            const MemoryResourceAccess& resource, uint32_t components,
-                           BufferAddressArgs args = {}) {
+                           BufferAddressArgs args = {}, uint32_t active = 0u) {
 	auto&      state = ctx.state;
 	const auto u32   = TypeU32(state);
 	const auto b     = TypeBool(state);
 	const auto binding = state.program.info.buffers[mem.resource].descriptor_index;
 	if (binding < state.live_formats.size() && state.live_formats[binding].format != 0u &&
-	    state.live_format_table != 0u && state.live_formats[binding].entry[0] == 0u) {
+	    state.live_format_table != 0u && state.live_formats[binding].lshift[0] == 0u &&
+	    state.live_formats[binding].vec_lshift == 0u) {
 		state.builder.InFunctionPrologue([&] {
 			PopulateLiveFormatOutputs(state, binding, state.live_formats[binding], 4u);
 			return 0u;
@@ -2828,35 +2839,492 @@ uint32_t LoadLiveFormatted(ValueEmitContext& ctx, const IR::Inst& inst, const IR
 	                       : LiveFormatFieldsForBinding(state, binding);
 	const bool half  = mem.data_bits == 16u;
 	const auto count = half ? mem.component_count : components;
-	const auto start     = ByteAddress(ctx, inst, mem, resource.byte_offset, args);
-	const auto in_bounds = RuntimeFormattedInBounds(ctx, inst, mem, resource, start, live.bytes, live.last_byte, args);
-	const auto base     = Binary(state, spv::OpBitwiseAnd, u32, start, live.base_mask);
-	const auto raw_type = TypeU32Composite(state, count);
-	const auto raws = EmitValueOrDefaultIfCondition(
-	    state, AndCondition(state, in_bounds, Unary(state, spv::OpLogicalNot, b, live.unknown)), raw_type,
-	    ConstantU32CompositeZero(state, count), [&]() {
-		    std::array<uint32_t, 4> loaded {};
-		    for (uint32_t output = 0; output < count; output++) {
-			    const auto address = Binary(state, spv::OpIAdd, u32, base, live.offset[output]);
-			    const auto dword = LoadWordInBounds(
-			        ctx, resource, Binary(state, spv::OpShiftRightLogical, u32, address, ConstantU32(state, 2)));
-			    const auto shift = Binary(state, spv::OpShiftLeftLogical, u32,
-			                              EmitAndConstant(state, address, 3u), ConstantU32(state, 3));
-			    loaded[output] = Binary(state, spv::OpShiftRightLogical, u32, dword, shift);
-		    }
-		    return ConstructU32Composite(state, count, loaded);
-	    });
-	std::array<uint32_t, 4> values {};
-	for (uint32_t output = 0; output < count; output++) {
-		const auto raw = count == 1u ? raws : ExtractU32(state, raws, output);
+	const auto start = ByteAddress(ctx, inst, mem, resource.byte_offset, args);
+	const auto& buf_info = state.program.info.buffers[mem.resource];
+	const bool speculative_ro =
+	    state.profile.select_guarded_loads && state.profile.robust_buffer_access &&
+	    !buf_info.written && !buf_info.atomic && buf_info.indirect_root != mem.resource &&
+	    !mem.coherent && !resource.physical && !resource.non_uniform;
+	const auto zero_u32 = ConstantU32(state, 0u);
+	const auto read_raw_at = [&](uint32_t addr, uint32_t cond) {
+		const auto dword_idx = Binary(state, spv::OpShiftRightLogical, u32, addr, ConstantU32(state, 2u));
+		if (speculative_ro) {
+			const auto safe_idx = Select(state, u32, cond, dword_idx, zero_u32);
+			const auto dword = LoadWordInBounds(ctx, resource, safe_idx);
+			const auto shift = Binary(state, spv::OpShiftLeftLogical, u32,
+			                          EmitAndConstant(state, addr, 3u), ConstantU32(state, 3u));
+			return Select(state, u32, cond, Binary(state, spv::OpShiftRightLogical, u32, dword, shift), zero_u32);
+		}
+		return EmitValueOrDefaultIfCondition(state, cond, u32, zero_u32, [&]() {
+			const auto dword = LoadWordInBounds(ctx, resource, dword_idx);
+			const auto shift = Binary(state, spv::OpShiftLeftLogical, u32,
+			                          EmitAndConstant(state, addr, 3u), ConstantU32(state, 3u));
+			return Binary(state, spv::OpShiftRightLogical, u32, dword, shift);
+		});
+	};
+	const auto fmt_base = Binary(state, spv::OpBitwiseAnd, u32, start, live.base_mask);
+	const auto raw_count = std::max(count, components);
+	const bool fast_bounds =
+	    mem.kind == IR::ResourceKind::Buffer && binding < state.memory_bounds.size() &&
+	    state.memory_bounds[binding].structured != 0u && state.memory_bounds[binding].raw != 0u &&
+	    !resource.physical && !resource.non_uniform &&
+	    (buf_info.packed_stride & IR::RuntimeBufferAddressing) != 0u;
+	const bool hoisted_vec = fast_bounds && !half && components >= 2u && components <= 4u && count == components &&
+	                         live.vec_eff_off != 0u && live.bound_ge_fmt != 0u &&
+	                         live.vec_eff_disp != 0u && live.vec_zero_lim_ok != 0u &&
+	                         live.vec_dwords != 0u && live.vec_check_struct != 0u &&
+	                         live.eff_base_mask != 0u && live.check_struct != 0u &&
+	                         state.memory_bounds[binding].struct_max_idx != 0u &&
+	                         state.live_buffer_vec4_function != 0u;
+	if (hoisted_vec) {
+		auto& bounds = state.memory_bounds[binding];
+		const auto u4 = TypeU32Vector(state, 4u);
+		const auto b4 = TypeBoolVector(state, 4u);
+		const auto splat_u4 = [&](uint32_t v) {
+			const auto id = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpCompositeConstruct, u4, id, v, v, v, v);
+			return id;
+		};
+		const auto splat_b4 = [&](uint32_t v) {
+			const auto id = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpCompositeConstruct, b4, id, v, v, v, v);
+			return id;
+		};
+		const auto idx_arg  = args.index != 0u ? args.index : ctx.Arg(inst, 1);
+		const auto voff_arg = args.index != 0u ? args.voffset : ctx.Arg(inst, 2);
+		const auto soff_arg = args.index != 0u ? args.soffset : ctx.Arg(inst, 3);
+		const bool zero_off = voff_arg == zero_u32 && soff_arg == zero_u32 &&
+		                      (args.dynamic_offset == 0u || args.dynamic_offset == zero_u32) && mem.offset == 0u;
+		auto idx_lane = idx_arg;
+		auto idx_no_wrap = ConstantBool(state, true);
+		if (bounds.add_tid != 0u) {
+			idx_lane = EmitAddU32(state, idx_arg, RuntimeBufferLane(state, bounds));
+			idx_no_wrap = Binary(state, spv::OpUGreaterThanEqual, b, idx_lane, idx_arg);
+		}
+		const auto record_idx_ok = AndCondition(state, idx_no_wrap,
+		                                        Binary(state, spv::OpULessThanEqual, b, idx_lane, bounds.struct_max_idx));
+		const auto struct_rec = Select(state, b, live.check_struct, record_idx_ok, ConstantBool(state, true));
+		const auto fmt_end = Binary(state, spv::OpIAdd, u32, start, live.last_byte);
+		const auto fmt_fits = AndCondition(state,
+		    Binary(state, spv::OpUGreaterThanEqual, b, fmt_end, start),
+		    Binary(state, spv::OpULessThan, b, fmt_end, resource.byte_size));
+		const auto base = Binary(state, spv::OpBitwiseAnd, u32, start, live.eff_base_mask);
+		const auto v_base = splat_u4(base);
+		const auto v_eff_addr = Binary(state, spv::OpIAdd, u4, v_base, live.vec_eff_off);
+		const auto v_addr_ok = Binary(state, spv::OpUGreaterThanEqual, b4, v_eff_addr, v_base);
+		const auto v_two = state.builder.Constant(spv::OpConstantComposite, u4,
+		                                          ConstantU32(state, 2u), ConstantU32(state, 2u),
+		                                          ConstantU32(state, 2u), ConstantU32(state, 2u));
+		const auto v_three = state.builder.Constant(spv::OpConstantComposite, u4,
+		                                            ConstantU32(state, 3u), ConstantU32(state, 3u),
+		                                            ConstantU32(state, 3u), ConstantU32(state, 3u));
+		const auto v_true = state.builder.Constant(spv::OpConstantComposite, b4,
+		                                           ConstantBool(state, true), ConstantBool(state, true),
+		                                           ConstantBool(state, true), ConstantBool(state, true));
+		const auto v_dword_idx = Binary(state, spv::OpShiftRightLogical, u4, v_eff_addr, v_two);
+		const auto v_elem_ok = Binary(state, spv::OpULessThan, b4, v_dword_idx, live.vec_dwords);
+		const auto v_raw_fits = Binary(state, spv::OpLogicalAnd, b4, v_addr_ok, v_elem_ok);
+		const auto v_fits = Select(state, b4, live.vec_unknown, v_raw_fits, splat_b4(fmt_fits));
+		const auto active_struct = active != 0u ? AndCondition(state, active, struct_rec) : struct_rec;
+		uint32_t v_payload_ok = 0u;
+		if (zero_off) {
+			v_payload_ok = Binary(state, spv::OpLogicalAnd, b4, live.vec_zero_lim_ok, splat_b4(active_struct));
+		} else {
+			const auto off0 = args.dynamic_offset != 0u
+			                      ? Binary(state, spv::OpIAdd, u32, voff_arg, args.dynamic_offset)
+			                  : mem.offset == 0u ? voff_arg
+			                                     : Binary(state, spv::OpIAdd, u32, voff_arg, ConstantU32(state, mem.offset));
+			const auto off0_no_wrap = (args.dynamic_offset != 0u || mem.offset != 0u)
+			                              ? Binary(state, spv::OpUGreaterThanEqual, b, off0, voff_arg)
+			                              : ConstantBool(state, true);
+			const auto eff_lim = Select(state, u32, bounds.raw,
+			                            Binary(state, spv::OpISub, u32, live.bound_lim_fmt, soff_arg),
+			                            live.bound_lim_fmt);
+			const auto raw_soff_ok = Select(state, b, bounds.raw,
+			                                Binary(state, spv::OpULessThanEqual, b, soff_arg, live.bound_lim_fmt),
+			                                ConstantBool(state, true));
+			const auto pre_ok = AndCondition(state, live.bound_ge_fmt, AndCondition(state, raw_soff_ok, active_struct));
+			const auto check_offset = Binary(state, spv::OpLogicalOr, b, bounds.raw, bounds.structured);
+			const auto v_off0 = splat_u4(off0);
+			const auto v_off = Binary(state, spv::OpIAdd, u4, v_off0, live.vec_eff_disp);
+			const auto v_off_ok = Select(state, b4, splat_b4(check_offset),
+			                             Binary(state, spv::OpLogicalAnd, b4,
+			                                    splat_b4(off0_no_wrap),
+			                                    Binary(state, spv::OpUGreaterThanEqual, b4, v_off, v_off0)),
+			                             v_true);
+			const auto v_lim_ok = Binary(state, spv::OpULessThanEqual, b4, v_off, splat_u4(eff_lim));
+			v_payload_ok = Binary(state, spv::OpLogicalAnd, b4, v_off_ok,
+			                      Binary(state, spv::OpLogicalAnd, b4, splat_b4(pre_ok), v_lim_ok));
+		}
+		const auto v_eff_cond = Binary(state, spv::OpLogicalAnd, b4, v_fits, v_payload_ok);
+		const auto v_active = active != 0u ? splat_b4(active) : 0u;
+		const auto v_zero = ConstantU32CompositeZero(state, 4u);
+		const auto v_safe_idx = speculative_ro ? Select(state, u4, v_eff_cond, v_dword_idx, v_zero) : 0u;
+		std::array<uint32_t, 4> dwords_loaded {zero_u32, zero_u32, zero_u32, zero_u32};
+		for (uint32_t i = 0; i < components; ++i) {
+			if (speculative_ro) {
+				dwords_loaded[i] = LoadWordInBounds(ctx, resource, ExtractU32(state, v_safe_idx, i));
+			} else {
+				const auto cond_i = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpCompositeExtract, b, cond_i, v_eff_cond, i);
+				const auto idx_i = ExtractU32(state, v_dword_idx, i);
+				dwords_loaded[i] = EmitValueOrDefaultIfCondition(
+				    state, cond_i, u32, zero_u32, [&]() { return LoadWordInBounds(ctx, resource, idx_i); });
+			}
+		}
+		const auto v_dwords_loaded = ConstructU32Composite(state, 4u, dwords_loaded);
+		const auto v_shift = Binary(state, spv::OpShiftLeftLogical, u4,
+		                            Binary(state, spv::OpBitwiseAnd, u4, v_eff_addr, v_three), v_three);
+		const auto v_raw = Select(state, u4, v_eff_cond,
+		                          Binary(state, spv::OpShiftRightLogical, u4, v_dwords_loaded, v_shift), v_zero);
+		const auto converted_vec = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpFunctionCall, u4, converted_vec, state.live_buffer_vec4_function,
+		                          live.vec_lshift, live.vec_right, live.vec_half_shift,
+		                          live.vec_is_signed, live.vec_is_norm, live.vec_is_fp16, live.vec_clamp_neg1,
+		                          live.vec_denom, live.vec_inv, v_raw);
+		const auto vfmt = Select(state, u4, live.vec_convert, converted_vec, live.vec_constant);
+		const auto vres = Select(state, u4, live.vec_unknown, v_raw, vfmt);
+		const auto out_v4 = v_active != 0u ? Select(state, u4, v_active, vres, v_zero) : vres;
+		if (components == 4u) return out_v4;
+		if (components == 2u) {
+			return ConstructU32Composite(state, 2u,
+			                             {ExtractU32(state, out_v4, 0u), ExtractU32(state, out_v4, 1u)});
+		}
+		const auto narrowed = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpVectorShuffle, TypeU32Vector(state, 3u), narrowed, out_v4, out_v4, 0u, 1u, 2u);
+		return narrowed;
+	}
+	const bool hoisted_one = fast_bounds && raw_count == 1u && !half &&
+	                         live.bound_ge_fmt != 0u && live.eff_base_mask != 0u &&
+	                         live.check_struct != 0u && live.dwords != 0u &&
+	                         state.memory_bounds[binding].struct_max_idx != 0u;
+	if (hoisted_one) {
+		auto& bounds = state.memory_bounds[binding];
+		const auto idx_arg  = args.index != 0u ? args.index : ctx.Arg(inst, 1);
+		const auto voff_arg = args.index != 0u ? args.voffset : ctx.Arg(inst, 2);
+		const auto soff_arg = args.index != 0u ? args.soffset : ctx.Arg(inst, 3);
+		const bool zero_off = voff_arg == zero_u32 && soff_arg == zero_u32 &&
+		                      (args.dynamic_offset == 0u || args.dynamic_offset == zero_u32) && mem.offset == 0u;
+		auto idx_lane = idx_arg;
+		auto idx_no_wrap = ConstantBool(state, true);
+		if (bounds.add_tid != 0u) {
+			idx_lane = EmitAddU32(state, idx_arg, RuntimeBufferLane(state, bounds));
+			idx_no_wrap = Binary(state, spv::OpUGreaterThanEqual, b, idx_lane, idx_arg);
+		}
+		const auto record_idx_ok = AndCondition(state, idx_no_wrap,
+		                                        Binary(state, spv::OpULessThanEqual, b, idx_lane, bounds.struct_max_idx));
+		uint32_t payload_ok = 0u;
+		if (zero_off) {
+			const auto struct_ok = Select(state, b, live.check_struct, record_idx_ok, ConstantBool(state, true));
+			payload_ok = AndCondition(state, live.bound_ge_fmt, struct_ok);
+		} else {
+			const auto off0 = args.dynamic_offset != 0u
+			                      ? Binary(state, spv::OpIAdd, u32, voff_arg, args.dynamic_offset)
+			                  : mem.offset == 0u ? voff_arg
+			                                     : Binary(state, spv::OpIAdd, u32, voff_arg, ConstantU32(state, mem.offset));
+			const auto off0_no_wrap = (args.dynamic_offset != 0u || mem.offset != 0u)
+			                              ? Binary(state, spv::OpUGreaterThanEqual, b, off0, voff_arg)
+			                              : ConstantBool(state, true);
+			const auto eff_lim = Select(state, u32, bounds.raw,
+			                            Binary(state, spv::OpISub, u32, live.bound_lim_fmt, soff_arg),
+			                            live.bound_lim_fmt);
+			const auto raw_soff_ok = Select(state, b, bounds.raw,
+			                                Binary(state, spv::OpULessThanEqual, b, soff_arg, live.bound_lim_fmt),
+			                                ConstantBool(state, true));
+			const auto check_offset = Binary(state, spv::OpLogicalOr, b, bounds.raw, bounds.structured);
+			const auto struct_ok = AndCondition(
+			    state,
+			    Select(state, b, live.check_struct, record_idx_ok, ConstantBool(state, true)),
+			    Select(state, b, check_offset, off0_no_wrap, ConstantBool(state, true)));
+			payload_ok = AndCondition(state, live.bound_ge_fmt,
+			    AndCondition(state, AndCondition(state, raw_soff_ok, struct_ok),
+			                 Binary(state, spv::OpULessThanEqual, b, off0, eff_lim)));
+		}
+		const auto fmt_end = Binary(state, spv::OpIAdd, u32, start, live.last_byte);
+		const auto fmt_fits = AndCondition(state,
+		    Binary(state, spv::OpUGreaterThanEqual, b, fmt_end, start),
+		    Binary(state, spv::OpULessThan, b, fmt_end, resource.byte_size));
+		const auto raw_elem = Binary(state, spv::OpULessThan, b,
+		                             Binary(state, spv::OpShiftRightLogical, u32, start, ConstantU32(state, 2u)),
+		                             live.dwords);
+		auto eff_cond = AndCondition(state, Select(state, b, live.unknown, raw_elem, fmt_fits), payload_ok);
+		if (active != 0u) eff_cond = AndCondition(state, active, eff_cond);
+		const auto eff_addr = Binary(state, spv::OpIAdd, u32,
+		                             Binary(state, spv::OpBitwiseAnd, u32, start, live.eff_base_mask),
+		                             live.eff_offset_0);
+		const auto raw_word = read_raw_at(eff_addr, eff_cond);
 		const auto converted = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpFunctionCall, u32, converted, state.live_buffer_component_function,
-		                          live.entry[output], live.denom[output], live.inv[output], raw);
-		values[output] = Select(state, u32, live.convert[output], converted, live.constant[output]);
+		                          live.lshift[0], live.right[0], live.half_shift[0],
+		                          live.is_signed[0], live.is_norm[0], live.is_fp16[0], live.clamp_neg1[0],
+		                          live.denom[0], live.inv[0], raw_word);
+		const auto formatted = Select(state, u32, live.convert[0], converted, live.constant[0]);
+		const auto result = Select(state, u32, live.unknown, raw_word, formatted);
+		return active != 0u ? Select(state, u32, active, result, zero_u32) : result;
+	}
+	uint32_t fmt_in_bounds = 0u;
+	std::array<uint32_t, 4> raw_starts {};
+	std::array<uint32_t, 4> raw_bounds {};
+	if (fast_bounds) {
+		auto& bounds = state.memory_bounds[binding];
+		const auto stride = state.memory_strides[binding];
+		const auto bytes = resource.byte_size;
+		const bool hoisted_fmt = live.bound_ge_fmt != 0u && bounds.struct_max_idx != 0u && live.dwords != 0u && live.check_struct != 0u;
+		const auto available = hoisted_fmt ? 0u : Binary(state, spv::OpISub, u32, bytes, resource.byte_offset);
+		const auto bytes_ge_off = hoisted_fmt ? 0u : Binary(state, spv::OpUGreaterThanEqual, b, bytes, resource.byte_offset);
+		const auto bytes_gt_off = hoisted_fmt ? 0u : Binary(state, spv::OpUGreaterThan, b, bytes, resource.byte_offset);
+		const auto idx_arg = args.index != 0u ? args.index : ctx.Arg(inst, 1);
+		const auto voff_arg = args.index != 0u ? args.voffset : ctx.Arg(inst, 2);
+		const auto soff_arg = args.index != 0u ? args.soffset : ctx.Arg(inst, 3);
+		const auto off0 = args.dynamic_offset != 0u
+		                      ? Binary(state, spv::OpIAdd, u32, voff_arg, args.dynamic_offset)
+		                  : mem.offset == 0u ? voff_arg
+		                                     : Binary(state, spv::OpIAdd, u32, voff_arg, ConstantU32(state, mem.offset));
+		const auto off0_no_wrap = (args.dynamic_offset != 0u || mem.offset != 0u)
+		                              ? Binary(state, spv::OpUGreaterThanEqual, b, off0, voff_arg)
+		                              : ConstantBool(state, true);
+		auto idx_lane = idx_arg;
+		auto idx_no_wrap = ConstantBool(state, true);
+		if (bounds.add_tid != 0u) {
+			idx_lane = EmitAddU32(state, idx_arg, RuntimeBufferLane(state, bounds));
+			idx_no_wrap = Binary(state, spv::OpUGreaterThanEqual, b, idx_lane, idx_arg);
+		}
+		if (bounds.struct_max_idx == 0u) {
+			bounds.struct_max_idx = state.builder.InFunctionPrologue([&] {
+				const auto avail_p = Binary(state, spv::OpISub, u32, state.memory_byte_sizes[binding],
+				                            state.memory_byte_offsets[binding]);
+				const auto last = Binary(state, spv::OpISub, u32, avail_p, ConstantU32(state, 1u));
+				return Binary(state, spv::OpUDiv, u32, last, EmitUMax32(state, stride, ConstantU32(state, 1u)));
+			});
+		}
+		const auto record_idx_ok = AndCondition(state, idx_no_wrap,
+		                                        Binary(state, spv::OpULessThanEqual, b, idx_lane, bounds.struct_max_idx));
+		const auto fmt_end = Binary(state, spv::OpIAdd, u32, start, live.last_byte);
+		const auto fmt_fits = AndCondition(state,
+		    Binary(state, spv::OpUGreaterThanEqual, b, fmt_end, start),
+		    Binary(state, spv::OpULessThan, b, fmt_end, bytes));
+		if (hoisted_fmt) {
+			const auto eff_lim = Select(state, u32, bounds.raw,
+			                            Binary(state, spv::OpISub, u32, live.bound_lim_fmt, soff_arg),
+			                            live.bound_lim_fmt);
+			const auto raw_soff_ok = Select(state, b, bounds.raw,
+			                                Binary(state, spv::OpULessThanEqual, b, soff_arg, live.bound_lim_fmt),
+			                                ConstantBool(state, true));
+			const auto check_offset = Binary(state, spv::OpLogicalOr, b, bounds.raw, bounds.structured);
+			const auto struct_fmt_ok = AndCondition(
+			    state,
+			    Select(state, b, live.check_struct, record_idx_ok, ConstantBool(state, true)),
+			    Select(state, b, check_offset, off0_no_wrap, ConstantBool(state, true)));
+			fmt_in_bounds = AndCondition(state, fmt_fits,
+			    AndCondition(state, live.bound_ge_fmt,
+			                 AndCondition(state, AndCondition(state, raw_soff_ok, struct_fmt_ok),
+			                              Binary(state, spv::OpULessThanEqual, b, off0, eff_lim))));
+		} else {
+			const auto record_ok = AndCondition(state, bytes_gt_off, record_idx_ok);
+			const auto after_soff = Binary(state, spv::OpISub, u32, available, soff_arg);
+			const auto soff_ok = AndCondition(state, bytes_ge_off,
+			                                  Binary(state, spv::OpULessThanEqual, b, soff_arg, available));
+			const auto raw_fmt_ok = AndCondition(state, soff_ok,
+			    AndCondition(state, off0_no_wrap,
+			                 AndCondition(state, Binary(state, spv::OpULessThanEqual, b, live.bytes, after_soff),
+			                              Binary(state, spv::OpULessThanEqual, b, off0,
+			                                     Binary(state, spv::OpISub, u32, after_soff, live.bytes)))));
+			const auto struct_fmt_ok = AndCondition(state, record_ok,
+			    AndCondition(state, off0_no_wrap,
+			                 AndCondition(state, Binary(state, spv::OpUGreaterThanEqual, b, stride, live.bytes),
+			                              Binary(state, spv::OpULessThanEqual, b, off0,
+			                                     Binary(state, spv::OpISub, u32, stride, live.bytes)))));
+			fmt_in_bounds = AndCondition(state, fmt_fits,
+			    Select(state, b, bounds.raw, raw_fmt_ok,
+			           Select(state, b, bounds.structured, struct_fmt_ok, ConstantBool(state, true))));
+		}
+		uint32_t base_payload_ok = 0u, base_payload_lim = 0u;
+		if (hoisted_fmt && live.bound_ge_4 != 0u) {
+			const auto eff_lim = Select(state, u32, bounds.raw,
+			                            Binary(state, spv::OpISub, u32, live.bound_lim_4, soff_arg),
+			                            live.bound_lim_4);
+			const auto raw_soff_ok = Select(state, b, bounds.raw,
+			                                Binary(state, spv::OpULessThanEqual, b, soff_arg, live.bound_lim_4),
+			                                ConstantBool(state, true));
+			const auto struct_rec_ok = Select(state, b, live.check_struct, record_idx_ok, ConstantBool(state, true));
+			base_payload_ok = AndCondition(state, live.bound_ge_4, AndCondition(state, raw_soff_ok, struct_rec_ok));
+			base_payload_lim = eff_lim;
+		} else {
+			const auto four = ConstantU32(state, 4u);
+			const auto avail_use = hoisted_fmt ? Binary(state, spv::OpISub, u32, bytes, resource.byte_offset) : available;
+			const auto ge_use = hoisted_fmt ? Binary(state, spv::OpUGreaterThanEqual, b, bytes, resource.byte_offset) : bytes_ge_off;
+			const auto gt_use = hoisted_fmt ? Binary(state, spv::OpUGreaterThan, b, bytes, resource.byte_offset) : bytes_gt_off;
+			const auto after_soff = Binary(state, spv::OpISub, u32, avail_use, soff_arg);
+			const auto soff_ok = AndCondition(state, ge_use, Binary(state, spv::OpULessThanEqual, b, soff_arg, avail_use));
+			const auto raw4_ok = AndCondition(state, soff_ok, Binary(state, spv::OpULessThanEqual, b, four, after_soff));
+			const auto raw4_lim = Binary(state, spv::OpISub, u32, after_soff, four);
+			const auto struct4_ok = AndCondition(state, AndCondition(state, gt_use, record_idx_ok),
+			                                     Binary(state, spv::OpUGreaterThanEqual, b, stride, four));
+			const auto struct4_lim = Binary(state, spv::OpISub, u32, stride, four);
+			base_payload_ok = Select(state, b, bounds.raw, raw4_ok,
+			                         Select(state, b, bounds.structured, struct4_ok, ConstantBool(state, true)));
+			base_payload_lim = Select(state, u32, bounds.raw, raw4_lim,
+			                          Select(state, u32, bounds.structured, struct4_lim, ConstantU32(state, UINT32_MAX)));
+		}
+		const auto dwords_use = live.dwords != 0u ? live.dwords : Binary(state, spv::OpShiftRightLogical, u32, bytes, ConstantU32(state, 2u));
+		const auto shift = bounds.swizzle_shift != 0u ? bounds.swizzle_shift : zero_u32;
+		const auto check_offset = Binary(state, spv::OpLogicalOr, b, bounds.raw, bounds.structured);
+		const auto off0_guard = Select(state, b, check_offset, off0_no_wrap, ConstantBool(state, true));
+		for (uint32_t i = 0; i < raw_count; ++i) {
+			if (i == 0u) {
+				raw_starts[i] = start;
+				const auto raw_elem = Binary(state, spv::OpULessThan, b,
+				                             Binary(state, spv::OpShiftRightLogical, u32, start, ConstantU32(state, 2u)),
+				                             dwords_use);
+				const auto lim_ok = Binary(state, spv::OpULessThanEqual, b, off0, base_payload_lim);
+				raw_bounds[i] = AndCondition(state, AndCondition(state, raw_elem, off0_guard),
+				                             AndCondition(state, base_payload_ok, lim_ok));
+			} else {
+				const auto disp = ConstantU32(state, i * 4u);
+				const auto step = live.step_4 != 0u
+				    ? (i == 1u ? live.step_4 : Binary(state, spv::OpIMul, u32, ConstantU32(state, i), live.step_4))
+				    : (shift == zero_u32 ? disp : Binary(state, spv::OpShiftLeftLogical, u32, disp, shift));
+				const auto addr = Binary(state, spv::OpIAdd, u32, start, step);
+				const auto addr_ok = Binary(state, spv::OpUGreaterThanEqual, b, addr, start);
+				const auto off = Binary(state, spv::OpIAdd, u32, off0, disp);
+				const auto off_ok = Select(state, b, check_offset,
+				                           AndCondition(state, off0_no_wrap,
+				                                        Binary(state, spv::OpUGreaterThanEqual, b, off, off0)),
+				                           ConstantBool(state, true));
+				const auto raw_elem = Binary(state, spv::OpULessThan, b,
+				                             Binary(state, spv::OpShiftRightLogical, u32, addr, ConstantU32(state, 2u)),
+				                             dwords_use);
+				const auto lim_ok = Binary(state, spv::OpULessThanEqual, b, off, base_payload_lim);
+				raw_starts[i] = addr;
+				raw_bounds[i] = AndCondition(state, AndCondition(state, addr_ok, raw_elem),
+				                             AndCondition(state, off_ok, AndCondition(state, base_payload_ok, lim_ok)));
+			}
+		}
+	} else {
+		fmt_in_bounds = RuntimeFormattedInBounds(ctx, inst, mem, resource, start, live.bytes, live.last_byte, args);
+		for (uint32_t i = 0; i < raw_count; ++i) {
+			auto word_args = args;
+			uint32_t word_start = start;
+			const auto rebased = RebaseRawComponent(mem, i);
+			if (i != 0u) {
+				if (word_args.index != 0u) {
+					word_args.dynamic_offset = Binary(state, spv::OpIAdd, u32, args.dynamic_offset, ConstantU32(state, i * 4u));
+				}
+				word_start = ByteAddress(ctx, inst, rebased, resource.byte_offset, word_args);
+			}
+			const auto raw_index = Binary(state, spv::OpShiftRightLogical, u32, word_start, ConstantU32(state, 2u));
+			const auto raw_fits = StorageBufferElementInBounds(state, rebased, resource, raw_index);
+			raw_starts[i] = word_start;
+			raw_bounds[i] = BufferIndexInBounds(ctx, inst, rebased, resource, raw_fits, {.bytes = 4u}, word_args);
+		}
+	}
+	if (raw_count == 1u && !half) {
+		auto eff_cond = Select(state, b, live.unknown, raw_bounds[0], fmt_in_bounds);
+		if (active != 0u) eff_cond = AndCondition(state, active, eff_cond);
+		const auto eff_addr = Select(state, u32, live.unknown, EmitAndConstant(state, raw_starts[0], ~3u),
+		                             Binary(state, spv::OpIAdd, u32, fmt_base, live.offset[0]));
+		const auto raw_word = read_raw_at(eff_addr, eff_cond);
+		const auto converted = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpFunctionCall, u32, converted, state.live_buffer_component_function,
+		                          live.lshift[0], live.right[0], live.half_shift[0],
+		                          live.is_signed[0], live.is_norm[0], live.is_fp16[0], live.clamp_neg1[0],
+		                          live.denom[0], live.inv[0], raw_word);
+		const auto formatted = Select(state, u32, live.convert[0], converted, live.constant[0]);
+		const auto result = Select(state, u32, live.unknown, raw_word, formatted);
+		return active != 0u ? Select(state, u32, active, result, zero_u32) : result;
+	}
+	std::array<uint32_t, 4> raw_words {};
+	std::array<uint32_t, 4> raw_fallbacks {};
+	for (uint32_t i = 0; i < raw_count; ++i) {
+		const auto is_fmt = i < count;
+		auto eff_cond = is_fmt ? Select(state, b, live.unknown, raw_bounds[i], fmt_in_bounds)
+		                       : AndCondition(state, live.unknown, raw_bounds[i]);
+		if (active != 0u) eff_cond = AndCondition(state, active, eff_cond);
+		const auto eff_addr = is_fmt ? Select(state, u32, live.unknown, EmitAndConstant(state, raw_starts[i], ~3u),
+		                                      Binary(state, spv::OpIAdd, u32, fmt_base, live.offset[i]))
+		                             : EmitAndConstant(state, raw_starts[i], ~3u);
+		const auto loaded = read_raw_at(eff_addr, eff_cond);
+		if (i < count) raw_words[i] = loaded;
+		if (i < components) raw_fallbacks[i] = loaded;
+	}
+	const bool have_vec_packed = !half && components == 4u && count == 4u && live.vec_lshift != 0u;
+	if (have_vec_packed && state.live_buffer_vec4_function != 0u) {
+		const auto u4 = TypeU32Vector(state, 4u);
+		const auto b4 = TypeBoolVector(state, 4u);
+		const auto vraw = ConstructU32Composite(state, 4u, raw_words);
+		const auto converted_vec = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpFunctionCall, u4, converted_vec, state.live_buffer_vec4_function,
+		                          live.vec_lshift, live.vec_right, live.vec_half_shift,
+		                          live.vec_is_signed, live.vec_is_norm, live.vec_is_fp16, live.vec_clamp_neg1,
+		                          live.vec_denom, live.vec_inv, vraw);
+		const auto vfmt = Select(state, u4, live.vec_convert, converted_vec, live.vec_constant);
+		const auto vres = Select(state, u4, live.vec_unknown, vraw, vfmt);
+		if (active != 0u) {
+			const auto active4 = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpCompositeConstruct, b4, active4, active, active, active, active);
+			return Select(state, u4, active4, vres, ConstantU32CompositeZero(state, 4u));
+		}
+		return vres;
+	}
+	std::array<uint32_t, 4> values {};
+	if (count > 1u && state.live_buffer_vec4_function != 0u) {
+		const auto u4 = TypeU32Vector(state, 4u);
+		const auto f4 = TypeF32Vector(state, 4u);
+		const auto b4 = TypeBoolVector(state, 4u);
+		const auto pack_u4 = [&](const std::array<uint32_t, 4>& arr, uint32_t pad) {
+			std::array<uint32_t, 4> padded {arr[0], arr[1], arr[2], arr[3]};
+			for (uint32_t i = count; i < 4u; ++i) padded[i] = pad;
+			return ConstructU32Composite(state, 4u, padded);
+		};
+		const auto pack_f4 = [&](const std::array<uint32_t, 4>& arr, uint32_t pad) {
+			std::array<uint32_t, 4> padded {arr[0], arr[1], arr[2], arr[3]};
+			for (uint32_t i = count; i < 4u; ++i) padded[i] = pad;
+			const auto id = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpCompositeConstruct, f4, id, padded[0], padded[1], padded[2], padded[3]);
+			return id;
+		};
+		const auto pack_b4 = [&](const std::array<uint32_t, 4>& arr, uint32_t pad) {
+			std::array<uint32_t, 4> padded {arr[0], arr[1], arr[2], arr[3]};
+			for (uint32_t i = count; i < 4u; ++i) padded[i] = pad;
+			const auto id = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpCompositeConstruct, b4, id, padded[0], padded[1], padded[2], padded[3]);
+			return id;
+		};
+		const auto converted_vec = state.builder.AllocateId();
+		state.builder.AddFunction(
+		    spv::OpFunctionCall, u4, converted_vec, state.live_buffer_vec4_function,
+		    live.vec_lshift != 0u ? live.vec_lshift : pack_u4(live.lshift, live.lshift[0]),
+		    live.vec_right != 0u ? live.vec_right : pack_u4(live.right, live.right[0]),
+		    live.vec_half_shift != 0u ? live.vec_half_shift : pack_u4(live.half_shift, live.half_shift[0]),
+		    live.vec_is_signed != 0u ? live.vec_is_signed : pack_b4(live.is_signed, live.is_signed[0]),
+		    live.vec_is_norm != 0u ? live.vec_is_norm : pack_b4(live.is_norm, live.is_norm[0]),
+		    live.vec_is_fp16 != 0u ? live.vec_is_fp16 : pack_b4(live.is_fp16, live.is_fp16[0]),
+		    live.vec_clamp_neg1 != 0u ? live.vec_clamp_neg1 : pack_b4(live.clamp_neg1, live.clamp_neg1[0]),
+		    live.vec_denom != 0u ? live.vec_denom : pack_f4(live.denom, live.denom[0]),
+		    live.vec_inv != 0u ? live.vec_inv : pack_f4(live.inv, live.inv[0]),
+		    pack_u4(raw_words, zero_u32));
+		for (uint32_t output = 0; output < count; ++output) {
+			values[output] = Select(state, u32, live.convert[output], ExtractU32(state, converted_vec, output),
+			                        live.constant[output]);
+		}
+	} else {
+		for (uint32_t output = 0; output < count; ++output) {
+			const auto converted = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpFunctionCall, u32, converted, state.live_buffer_component_function,
+			                          live.lshift[output], live.right[output], live.half_shift[output],
+			                          live.is_signed[output], live.is_norm[output], live.is_fp16[output],
+			                          live.clamp_neg1[output], live.denom[output], live.inv[output], raw_words[output]);
+			values[output] = Select(state, u32, live.convert[output], converted, live.constant[output]);
+		}
 	}
 	uint32_t decoded_result = 0;
 	if (!half) {
-		decoded_result = ConstructU32Composite(state, components, values);
+		std::array<uint32_t, 4> final_vals {};
+		for (uint32_t word = 0; word < components; ++word) {
+			const auto val = Select(state, u32, live.unknown, raw_fallbacks[word], values[word]);
+			final_vals[word] = active != 0u ? Select(state, u32, active, val, zero_u32) : val;
+		}
+		decoded_result = ConstructU32Composite(state, components, final_vals);
 	} else {
 		const auto narrow = [&](uint32_t component) {
 			if (component >= count) return ConstantU32(state, 0u);
@@ -2876,21 +3344,12 @@ uint32_t LoadLiveFormatted(ValueEmitContext& ctx, const IR::Inst& inst, const IR
 			const auto pair = state.builder.AllocateId();
 			state.builder.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 2), pair, real(word * 2u), real(word * 2u + 1u));
 			const auto halves = EmitPackHalf2x16(state, pair);
-			packed[word] = Select(state, u32, live.integer, integer, halves);
+			const auto val = Select(state, u32, live.unknown, raw_fallbacks[word], Select(state, u32, live.integer, integer, halves));
+			packed[word] = active != 0u ? Select(state, u32, active, val, zero_u32) : val;
 		}
 		decoded_result = ConstructU32Composite(state, components, packed);
 	}
-	return EmitValueOrDefaultIfCondition(state, live.unknown, TypeU32Composite(state, components), decoded_result, [&]() {
-		std::array<uint32_t, 4> fallback {};
-		for (uint32_t word = 0; word < components; word++) {
-			auto word_args = args;
-			if (word_args.index != 0u && word != 0u) {
-				word_args.dynamic_offset = Binary(state, spv::OpIAdd, u32, args.dynamic_offset, ConstantU32(state, word * 4u));
-			}
-			fallback[word] = LoadWordPrepared(ctx, inst, RebaseRawComponent(mem, word), resource, word_args);
-		}
-		return ConstructU32Composite(state, components, fallback);
-	});
+	return decoded_result;
 }
 
 const EmitterState::RuntimeFormatMeta& RuntimeFormatMetaFor(EmitterState& state, const IR::MemoryInfo& mem) {
@@ -3022,7 +3481,10 @@ uint32_t LoadRuntimeFormatted(ValueEmitContext& ctx, const IR::Inst& inst, const
 struct LiveFormatBindingShape {
 	uint32_t binding        = 0u;
 	uint32_t output_count   = 0u;
+	uint32_t raw_count      = 0u;
+	uint32_t lane_half      = 0u;
 	bool     is_store       = false;
+	bool     pack_vec       = false;
 	bool     has_stride     = false;
 	bool     has_bounds     = false;
 	bool     has_addressing = false;
@@ -3039,32 +3501,43 @@ LiveFormatBindingShape LiveFormatBindingShapeFor(
 	                             buffer.source < state.program.descriptor_sources.size() &&
 	                             !state.program.descriptor_sources[buffer.source].indirect_descriptor;
 	const bool  has_addressing = has_bounds && (buffer.packed_stride & IR::RuntimeBufferAddressing) != 0u;
+	const bool  has_half       = !key.is_store && key.data_bits == 16u;
+	const auto  output_count   = key.is_store ? 0u : (has_half ? key.component_count : key.components);
 	return {
 	    .binding        = buffer.descriptor_index,
-	    .output_count   = key.is_store ? 0u : (key.data_bits == 16u ? key.component_count : key.components),
+	    .output_count   = output_count,
+	    .raw_count      = key.is_store ? 0u : std::max(output_count, key.components),
+	    .lane_half      = key.lane_half,
 	    .is_store       = key.is_store,
+	    .pack_vec       = !key.is_store && !has_half && key.components >= 2u && key.components <= 4u &&
+	                      output_count == key.components && has_addressing,
 	    .has_stride     = has_stride,
 	    .has_bounds     = has_bounds,
 	    .has_addressing = has_addressing,
 	    .has_add_tid    = has_addressing && state.program.stage == ShaderType::Compute,
 	    .has_relaxed    = has_bounds && state.profile.robust_buffer_access,
-	    .has_half       = !key.is_store && key.data_bits == 16u,
+	    .has_half       = has_half,
 	};
 }
 
 uint32_t LiveFormatBindingType(EmitterState& state, const LiveFormatBindingShape& shape) {
 	const auto u32     = TypeU32(state);
+	const auto f32     = TypeF32(state);
 	const auto boolean = TypeBool(state);
+	const auto u4      = TypeU32Vector(state, 4u);
+	const auto f4      = TypeF32Vector(state, 4u);
+	const auto b4      = TypeBoolVector(state, 4u);
 	std::vector<uint32_t> members {u32, u32, u32, u32, u32, boolean};
 	if (shape.has_stride) members.push_back(u32);
 	if (shape.has_bounds) {
 		members.push_back(boolean);
 		members.push_back(boolean);
+		members.push_back(u32);
 		if (shape.has_relaxed) members.push_back(boolean);
 		if (shape.has_addressing) {
-			members.push_back(boolean);
 			members.push_back(u32);
-			if (shape.has_add_tid) members.push_back(boolean);
+			members.push_back(u32);
+			if (shape.has_add_tid) members.push_back(u32);
 		}
 	}
 	if (shape.is_store) {
@@ -3076,13 +3549,54 @@ uint32_t LiveFormatBindingType(EmitterState& state, const LiveFormatBindingShape
 			members.push_back(u32);
 		}
 	} else {
-		for (uint32_t o = 0; o < shape.output_count; ++o) {
-			members.push_back(u32);
-			members.push_back(u32);
-			members.push_back(u32);
-			members.push_back(u32);
-			members.push_back(u32);
+		members.push_back(u32);
+		const bool one_fast = shape.raw_count == 1u && !shape.has_half;
+		if (shape.has_bounds) {
 			members.push_back(boolean);
+			members.push_back(boolean);
+			members.push_back(u32);
+			if (!one_fast && !shape.pack_vec && shape.raw_count > 0u) {
+				members.push_back(boolean);
+				members.push_back(u32);
+				if (shape.raw_count > 1u && shape.has_addressing) members.push_back(u32);
+			}
+		}
+		if (shape.pack_vec || one_fast) members.push_back(u32);
+		if (shape.pack_vec) {
+			members.push_back(u4);
+			if (shape.has_bounds) {
+				members.push_back(u4);
+				members.push_back(b4);
+			}
+			members.push_back(u4);
+			members.push_back(b4);
+			members.push_back(u4);
+			members.push_back(u4);
+			members.push_back(u4);
+			members.push_back(b4);
+			members.push_back(b4);
+			members.push_back(b4);
+			members.push_back(b4);
+			members.push_back(f4);
+			members.push_back(f4);
+			members.push_back(u4);
+			members.push_back(b4);
+			members.push_back(b4);
+		} else {
+			for (uint32_t o = 0; o < shape.output_count; ++o) {
+				members.push_back(u32);
+				members.push_back(u32);
+				members.push_back(u32);
+				members.push_back(u32);
+				members.push_back(boolean);
+				members.push_back(boolean);
+				members.push_back(boolean);
+				members.push_back(boolean);
+				members.push_back(f32);
+				members.push_back(f32);
+				members.push_back(u32);
+				members.push_back(boolean);
+			}
 		}
 		if (shape.has_half) {
 			members.push_back(boolean);
@@ -3095,14 +3609,20 @@ uint32_t LiveFormatBindingType(EmitterState& state, const LiveFormatBindingShape
 uint32_t PackLiveFormatBinding(
     EmitterState& state, const EmitterState::LiveFormatHelperKey& key, uint32_t binding_type) {
 	const auto shape = LiveFormatBindingShapeFor(state, key);
-	const std::array<uint32_t, 4> cache_key {
-	    key.resource, uint32_t(shape.is_store), shape.output_count, uint32_t(shape.has_half)};
+	const std::array<uint32_t, 6> cache_key {
+	    key.resource, uint32_t(shape.is_store), shape.pack_vec ? 4u : shape.output_count,
+	    uint32_t(shape.has_half) | (shape.pack_vec ? 2u : 0u),
+	    shape.pack_vec ? 4u : shape.raw_count, shape.lane_half};
 	if (const auto found = state.live_format_binding_values.find(cache_key);
 	    found != state.live_format_binding_values.end()) {
 		return found->second;
 	}
 	const auto packed = state.builder.InFunctionPrologue([&] {
-		const auto b = shape.binding;
+		const auto u32     = TypeU32(state);
+		const auto boolean = TypeBool(state);
+		const auto u4      = TypeU32Vector(state, 4u);
+		const auto b4      = TypeBoolVector(state, 4u);
+		const auto b       = shape.binding;
 		if (state.memory_byte_offsets[b] == 0u) {
 			const auto offset_word =
 			    EmitShaderDataDwordLoad(state, state.program.bindings.memory_offset_dword + b / 4u);
@@ -3113,34 +3633,65 @@ uint32_t PackLiveFormatBinding(
 		}
 		if (state.live_formats[b].format == 0u) {
 			state.live_formats[b] = LiveFormatFieldsForBinding(state, b, shape.is_store ? 0u : 4u);
-		} else if (!shape.is_store && state.live_format_table != 0u && state.live_formats[b].entry[0] == 0u) {
+		} else if (!shape.is_store && state.live_format_table != 0u && state.live_formats[b].lshift[0] == 0u) {
 			PopulateLiveFormatOutputs(state, b, state.live_formats[b], 4u);
 		}
-		auto&       live   = state.live_formats[b];
-		const auto& bounds = state.memory_bounds[b];
+		auto& live   = state.live_formats[b];
+		auto& bounds = state.memory_bounds[b];
 		if (shape.is_store && live.store_kind[0] == 0u) {
 			const auto fields = LiveFormatStoreFields(state, live);
 			live.store_kind   = fields.kind;
 			live.store_size   = fields.size;
 			live.store_offset = fields.offset;
 		}
+		const auto byte_off  = state.memory_byte_offsets[b];
+		const auto byte_size = state.memory_byte_sizes[b];
 		std::vector<uint32_t> values {
-		    state.memory_byte_offsets[b],
-		    state.memory_byte_sizes[b],
+		    byte_off,
+		    byte_size,
 		    live.bytes,
 		    live.last_byte,
 		    live.base_mask,
 		    live.unknown,
 		};
 		if (shape.has_stride) values.push_back(state.memory_strides[b]);
+		uint32_t sw_shift = 0u;
 		if (shape.has_bounds) {
+			const auto stride = state.memory_strides[b];
+			const auto avail  = Binary(state, spv::OpISub, u32, byte_size, byte_off);
+			if (bounds.struct_max_idx == 0u) {
+				bounds.struct_max_idx = Binary(state, spv::OpUDiv, u32,
+				                               Binary(state, spv::OpISub, u32, avail, ConstantU32(state, 1u)),
+				                               EmitUMax32(state, stride, ConstantU32(state, 1u)));
+			}
 			values.push_back(bounds.structured);
 			values.push_back(bounds.raw);
+			values.push_back(bounds.struct_max_idx);
 			if (shape.has_relaxed) values.push_back(bounds.relaxed);
 			if (shape.has_addressing) {
-				values.push_back(bounds.swizzle);
-				values.push_back(bounds.index_stride);
-				if (shape.has_add_tid) values.push_back(bounds.add_tid);
+				sw_shift = Select(state, u32, bounds.swizzle,
+				                  Binary(state, spv::OpIAdd, u32, bounds.index_stride, ConstantU32(state, 3u)),
+				                  ConstantU32(state, 0u));
+				const auto sw_mask = Binary(state, spv::OpISub, u32,
+				                            Binary(state, spv::OpShiftLeftLogical, u32, ConstantU32(state, 1u), sw_shift),
+				                            ConstantU32(state, 1u));
+				values.push_back(sw_shift);
+				values.push_back(sw_mask);
+				if (shape.has_add_tid) {
+					auto& lane = bounds.lane[shape.lane_half];
+					if (lane == 0u) {
+						const auto saved_half = state.lane_half;
+						state.lane_half = shape.lane_half;
+						const auto subgroup_size = state.input_info.compute != nullptr ? state.input_info.compute->host_subgroup_size : 0u;
+						const auto lane_idx = subgroup_size != 0u && subgroup_size < 32u
+						    ? Binary(state, spv::OpBitwiseAnd, u32, EmitLocalInvocationIndex(state),
+						             ConstantU32(state, state.program.wave_size - 1u))
+						    : BufferLane(state);
+						lane = Select(state, u32, bounds.add_tid, lane_idx, ConstantU32(state, 0u));
+						state.lane_half = saved_half;
+					}
+					values.push_back(lane);
+				}
 			}
 		}
 		if (shape.is_store) {
@@ -3152,13 +3703,160 @@ uint32_t PackLiveFormatBinding(
 				values.push_back(live.store_offset[c]);
 			}
 		} else {
-			for (uint32_t o = 0; o < shape.output_count; ++o) {
-				values.push_back(live.offset[o]);
-				values.push_back(live.entry[o]);
-				values.push_back(live.denom[o]);
-				values.push_back(live.inv[o]);
-				values.push_back(live.constant[o]);
-				values.push_back(live.convert[o]);
+			const auto f4 = TypeF32Vector(state, 4u);
+			const auto dwords_v = Binary(state, spv::OpShiftRightLogical, u32, byte_size, ConstantU32(state, 2u));
+			values.push_back(dwords_v);
+			const bool one_fast = shape.raw_count == 1u && !shape.has_half;
+			uint32_t check_struct_v = 0u;
+			uint32_t step4_v = 0u;
+			uint32_t eff_bound_ge_v = 0u;
+			uint32_t eff_bound_lim_v = 0u;
+			if (shape.has_bounds) {
+				const auto stride = state.memory_strides[b];
+				const auto avail  = Binary(state, spv::OpISub, u32, byte_size, byte_off);
+				const auto eff_fmt_bytes = one_fast
+				    ? Select(state, u32, live.unknown, ConstantU32(state, 4u), live.bytes)
+				    : live.bytes;
+				const auto avail_ge_fmt = AndCondition(state,
+				    Binary(state, spv::OpUGreaterThanEqual, boolean, byte_size, byte_off),
+				    Binary(state, spv::OpULessThanEqual, boolean, eff_fmt_bytes, avail));
+				const auto avail_minus_fmt = Binary(state, spv::OpISub, u32, avail, eff_fmt_bytes);
+				const auto struct_ge_fmt = AndCondition(state,
+				    Binary(state, spv::OpUGreaterThan, boolean, byte_size, byte_off),
+				    Binary(state, spv::OpUGreaterThanEqual, boolean, stride, eff_fmt_bytes));
+				const auto struct_max_off_fmt = Binary(state, spv::OpISub, u32, stride, eff_fmt_bytes);
+				check_struct_v = AndCondition(state, Unary(state, spv::OpLogicalNot, boolean, bounds.raw),
+				                              bounds.structured);
+				const auto bound_ge_fmt = Select(state, boolean, bounds.raw, avail_ge_fmt,
+				                                 Select(state, boolean, bounds.structured, struct_ge_fmt,
+				                                        ConstantBool(state, true)));
+				const auto bound_lim_fmt = Select(state, u32, bounds.raw, avail_minus_fmt,
+				                                  Select(state, u32, bounds.structured, struct_max_off_fmt,
+				                                         ConstantU32(state, UINT32_MAX)));
+				values.push_back(check_struct_v);
+				if (shape.pack_vec) {
+					const auto four = ConstantU32(state, 4u);
+					const auto avail_ge_4 = AndCondition(state,
+					    Binary(state, spv::OpUGreaterThanEqual, boolean, byte_size, byte_off),
+					    Binary(state, spv::OpULessThanEqual, boolean, four, avail));
+					const auto avail_minus_4 = Binary(state, spv::OpISub, u32, avail, four);
+					const auto struct_ge_4 = AndCondition(state,
+					    Binary(state, spv::OpUGreaterThan, boolean, byte_size, byte_off),
+					    Binary(state, spv::OpUGreaterThanEqual, boolean, stride, four));
+					const auto struct_max_off_4 = Binary(state, spv::OpISub, u32, stride, four);
+					const auto bound_ge_4 = Select(state, boolean, bounds.raw, avail_ge_4,
+					                               Select(state, boolean, bounds.structured, struct_ge_4,
+					                                      ConstantBool(state, true)));
+					const auto bound_lim_4 = Select(state, u32, bounds.raw, avail_minus_4,
+					                                Select(state, u32, bounds.structured, struct_max_off_4,
+					                                       ConstantU32(state, UINT32_MAX)));
+					eff_bound_ge_v = Select(state, boolean, live.unknown, bound_ge_4, bound_ge_fmt);
+					eff_bound_lim_v = Select(state, u32, live.unknown, bound_lim_4, bound_lim_fmt);
+					values.push_back(eff_bound_ge_v);
+					values.push_back(eff_bound_lim_v);
+					if (shape.raw_count > 1u && shape.has_addressing) {
+						step4_v = Binary(state, spv::OpShiftLeftLogical, u32, four, sw_shift);
+					}
+				} else {
+					values.push_back(bound_ge_fmt);
+					values.push_back(bound_lim_fmt);
+					if (!one_fast && shape.raw_count > 0u) {
+						const auto four = ConstantU32(state, 4u);
+						const auto avail_ge_4 = AndCondition(state,
+						    Binary(state, spv::OpUGreaterThanEqual, boolean, byte_size, byte_off),
+						    Binary(state, spv::OpULessThanEqual, boolean, four, avail));
+						const auto avail_minus_4 = Binary(state, spv::OpISub, u32, avail, four);
+						const auto struct_ge_4 = AndCondition(state,
+						    Binary(state, spv::OpUGreaterThan, boolean, byte_size, byte_off),
+						    Binary(state, spv::OpUGreaterThanEqual, boolean, stride, four));
+						const auto struct_max_off_4 = Binary(state, spv::OpISub, u32, stride, four);
+						values.push_back(Select(state, boolean, bounds.raw, avail_ge_4,
+						                        Select(state, boolean, bounds.structured, struct_ge_4,
+						                               ConstantBool(state, true))));
+						values.push_back(Select(state, u32, bounds.raw, avail_minus_4,
+						                        Select(state, u32, bounds.structured, struct_max_off_4,
+						                               ConstantU32(state, UINT32_MAX))));
+						if (shape.raw_count > 1u && shape.has_addressing) {
+							step4_v = Binary(state, spv::OpShiftLeftLogical, u32, four, sw_shift);
+							values.push_back(step4_v);
+						}
+					}
+				}
+			}
+			if (shape.pack_vec || one_fast) {
+				values.push_back(Select(state, u32, live.unknown, ConstantU32(state, ~3u), live.base_mask));
+			}
+			if (shape.pack_vec) {
+				const auto make_u4 = [&](const std::array<uint32_t, 4>& arr) {
+					return ConstructU32Composite(state, 4u, arr);
+				};
+				const auto make_f4 = [&](const std::array<uint32_t, 4>& arr) {
+					const auto id = state.builder.AllocateId();
+					state.builder.AddFunction(spv::OpCompositeConstruct, f4, id, arr[0], arr[1], arr[2], arr[3]);
+					return id;
+				};
+				const auto make_b4 = [&](const std::array<uint32_t, 4>& arr) {
+					const auto id = state.builder.AllocateId();
+					state.builder.AddFunction(spv::OpCompositeConstruct, b4, id, arr[0], arr[1], arr[2], arr[3]);
+					return id;
+				};
+				const auto vec_off = make_u4(live.offset);
+				const auto unk4 = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpCompositeConstruct, b4, unk4,
+				                          live.unknown, live.unknown, live.unknown, live.unknown);
+				uint32_t v_step = ConstantU32CompositeZero(state, 4u);
+				if (step4_v != 0u) {
+					v_step = make_u4({ConstantU32(state, 0u), step4_v,
+					                  Binary(state, spv::OpIMul, u32, ConstantU32(state, 2u), step4_v),
+					                  Binary(state, spv::OpIMul, u32, ConstantU32(state, 3u), step4_v)});
+				}
+				const auto vec_eff_off = Select(state, u4, unk4, v_step, vec_off);
+				const auto vec_dwords = make_u4({dwords_v, dwords_v, dwords_v, dwords_v});
+				const auto cs_val = check_struct_v != 0u ? check_struct_v : ConstantBool(state, false);
+				const auto vec_cs = make_b4({cs_val, cs_val, cs_val, cs_val});
+				values.push_back(vec_eff_off);
+				if (shape.has_bounds) {
+					const auto v_disp = make_u4({ConstantU32(state, 0u), ConstantU32(state, 4u),
+					                             ConstantU32(state, 8u), ConstantU32(state, 12u)});
+					const auto vec_eff_disp = Select(state, u4, unk4, v_disp, ConstantU32CompositeZero(state, 4u));
+					const auto bge4 = make_b4({eff_bound_ge_v, eff_bound_ge_v, eff_bound_ge_v, eff_bound_ge_v});
+					const auto lim4 = make_u4({eff_bound_lim_v, eff_bound_lim_v, eff_bound_lim_v, eff_bound_lim_v});
+					const auto vec_zero_lim_ok = Binary(state, spv::OpLogicalAnd, b4, bge4,
+					                                    Binary(state, spv::OpULessThanEqual, b4, vec_eff_disp, lim4));
+					values.push_back(vec_eff_disp);
+					values.push_back(vec_zero_lim_ok);
+				}
+				values.push_back(vec_dwords);
+				values.push_back(vec_cs);
+				values.push_back(make_u4(live.lshift));
+				values.push_back(make_u4(live.right));
+				values.push_back(make_u4(live.half_shift));
+				values.push_back(make_b4(live.is_signed));
+				values.push_back(make_b4(live.is_norm));
+				values.push_back(make_b4(live.is_fp16));
+				values.push_back(make_b4(live.clamp_neg1));
+				values.push_back(make_f4(live.denom));
+				values.push_back(make_f4(live.inv));
+				values.push_back(make_u4(live.constant));
+				values.push_back(make_b4(live.convert));
+				values.push_back(unk4);
+			} else {
+				for (uint32_t o = 0; o < shape.output_count; ++o) {
+					values.push_back(one_fast && o == 0u
+					                     ? Select(state, u32, live.unknown, ConstantU32(state, 0u), live.offset[o])
+					                     : live.offset[o]);
+					values.push_back(live.lshift[o]);
+					values.push_back(live.right[o]);
+					values.push_back(live.half_shift[o]);
+					values.push_back(live.is_signed[o]);
+					values.push_back(live.is_norm[o]);
+					values.push_back(live.is_fp16[o]);
+					values.push_back(live.clamp_neg1[o]);
+					values.push_back(live.denom[o]);
+					values.push_back(live.inv[o]);
+					values.push_back(live.constant[o]);
+					values.push_back(live.convert[o]);
+				}
 			}
 			if (shape.has_half) {
 				values.push_back(live.is_uint);
@@ -3177,6 +3875,8 @@ uint32_t PackLiveFormatBinding(
 void UnpackLiveFormatBinding(EmitterState& state, const LiveFormatBindingShape& shape, uint32_t packed) {
 	const auto u32     = TypeU32(state);
 	const auto boolean = TypeBool(state);
+	const auto u4      = TypeU32Vector(state, 4u);
+	const auto b4      = TypeBoolVector(state, 4u);
 	uint32_t   member  = 0u;
 	const auto extract = [&](uint32_t type) {
 		const auto id = state.builder.AllocateId();
@@ -3195,13 +3895,17 @@ void UnpackLiveFormatBinding(EmitterState& state, const LiveFormatBindingShape& 
 	live.format                   = live.bytes;
 	if (shape.has_stride) state.memory_strides[b] = extract(u32);
 	if (shape.has_bounds) {
-		bounds.structured = extract(boolean);
-		bounds.raw        = extract(boolean);
+		bounds.structured     = extract(boolean);
+		bounds.raw            = extract(boolean);
+		bounds.struct_max_idx = extract(u32);
 		if (shape.has_relaxed) bounds.relaxed = extract(boolean);
 		if (shape.has_addressing) {
-			bounds.swizzle      = extract(boolean);
-			bounds.index_stride = extract(u32);
-			if (shape.has_add_tid) bounds.add_tid = extract(boolean);
+			bounds.swizzle_shift = extract(u32);
+			bounds.swizzle_mask  = extract(u32);
+			if (shape.has_add_tid) {
+				bounds.lane[state.lane_half] = extract(u32);
+				bounds.add_tid               = bounds.lane[state.lane_half];
+			}
 		}
 	}
 	if (shape.is_store) {
@@ -3213,13 +3917,60 @@ void UnpackLiveFormatBinding(EmitterState& state, const LiveFormatBindingShape& 
 			live.store_offset[c] = extract(u32);
 		}
 	} else {
-		for (uint32_t o = 0; o < shape.output_count; ++o) {
-			live.offset[o]   = extract(u32);
-			live.entry[o]    = extract(u32);
-			live.denom[o]    = extract(u32);
-			live.inv[o]      = extract(u32);
-			live.constant[o] = extract(u32);
-			live.convert[o]  = extract(boolean);
+		const auto f32 = TypeF32(state);
+		const auto f4  = TypeF32Vector(state, 4u);
+		const bool one_fast = shape.raw_count == 1u && !shape.has_half;
+		live.dwords = extract(u32);
+		if (shape.has_bounds) {
+			live.check_struct  = extract(boolean);
+			live.bound_ge_fmt  = extract(boolean);
+			live.bound_lim_fmt = extract(u32);
+			if (!one_fast && !shape.pack_vec && shape.raw_count > 0u) {
+				live.bound_ge_4  = extract(boolean);
+				live.bound_lim_4 = extract(u32);
+				if (shape.raw_count > 1u && shape.has_addressing) live.step_4 = extract(u32);
+			}
+		}
+		if (shape.pack_vec || one_fast) {
+			live.eff_base_mask = extract(u32);
+		}
+		if (shape.pack_vec) {
+			live.vec_eff_off      = extract(u4);
+			if (shape.has_bounds) {
+				live.vec_eff_disp    = extract(u4);
+				live.vec_zero_lim_ok = extract(b4);
+			}
+			live.vec_dwords       = extract(u4);
+			live.vec_check_struct = extract(b4);
+			live.vec_lshift       = extract(u4);
+			live.vec_right        = extract(u4);
+			live.vec_half_shift   = extract(u4);
+			live.vec_is_signed    = extract(b4);
+			live.vec_is_norm      = extract(b4);
+			live.vec_is_fp16      = extract(b4);
+			live.vec_clamp_neg1   = extract(b4);
+			live.vec_denom        = extract(f4);
+			live.vec_inv          = extract(f4);
+			live.vec_constant     = extract(u4);
+			live.vec_convert      = extract(b4);
+			live.vec_unknown      = extract(b4);
+		} else {
+			for (uint32_t o = 0; o < shape.output_count; ++o) {
+				const auto off = extract(u32);
+				live.offset[o] = off;
+				if (one_fast && o == 0u) live.eff_offset_0 = off;
+				live.lshift[o]     = extract(u32);
+				live.right[o]      = extract(u32);
+				live.half_shift[o] = extract(u32);
+				live.is_signed[o]  = extract(boolean);
+				live.is_norm[o]    = extract(boolean);
+				live.is_fp16[o]    = extract(boolean);
+				live.clamp_neg1[o] = extract(boolean);
+				live.denom[o]      = extract(f32);
+				live.inv[o]        = extract(f32);
+				live.constant[o]   = extract(u32);
+				live.convert[o]    = extract(boolean);
+			}
 		}
 		if (shape.has_half) {
 			live.is_uint = extract(boolean);
@@ -3234,8 +3985,15 @@ bool LiveFormatUsesLaneHalf(const EmitterState& state, uint32_t resource) {
 	        (IR::RuntimeBufferAddressing | (1u << 20u))) != 0u;
 }
 
+bool IsZeroLiveFormatOffset(const IR::Inst& inst, const IR::MemoryInfo& mem) {
+	if (mem.offen || mem.offset != 0u || inst.NumArgs() < 4u) return false;
+	const auto voff = inst.Arg(2).Resolve();
+	const auto soff = inst.Arg(3).Resolve();
+	return voff.IsImmediate() && voff.U32() == 0u && soff.IsImmediate() && soff.U32() == 0u;
+}
+
 std::optional<EmitterState::LiveFormatHelperKey> LiveFormatKeyFor(
-    const EmitterState& state, const IR::MemoryInfo& mem, uint32_t components, bool is_store) {
+    const EmitterState& state, const IR::Inst& inst, const IR::MemoryInfo& mem, uint32_t components, bool is_store) {
 	if (state.program.table_mode || mem.kind != IR::ResourceKind::Buffer) return std::nullopt;
 	if (mem.resource >= state.program.info.buffers.size()) return std::nullopt;
 	const auto& buffer = state.program.info.buffers[mem.resource];
@@ -3263,20 +4021,27 @@ std::optional<EmitterState::LiveFormatHelperKey> LiveFormatKeyFor(
 	    .idxen           = mem.idxen,
 	    .offen           = mem.offen,
 	    .is_store        = is_store,
+	    .zero_offset     = IsZeroLiveFormatOffset(inst, mem),
 	};
 }
 
 uint32_t LoadBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t components) {
 	auto& state = ctx.state;
 	const auto mem = ctx.Memory(inst);
-	if (const auto key = LiveFormatKeyFor(state, mem, components, false)) {
+	if (const auto key = LiveFormatKeyFor(state, inst, mem, components, false)) {
 		if (const auto found = state.live_format_helpers.find(*key); found != state.live_format_helpers.end()) {
 			const auto binding_value = PackLiveFormatBinding(state, *key, found->second.binding_type);
 			const auto result        = state.builder.AllocateId();
-			state.builder.AddFunction(spv::OpFunctionCall, TypeU32Composite(state, components), result,
-			                          found->second.function, ctx.Arg(inst, 1), ctx.Arg(inst, 2), ctx.Arg(inst, 3),
-			                          ConstantU32(state, mem.offset), ctx.Arg(inst, inst.NumArgs() - 1),
-			                          binding_value);
+			if (key->zero_offset) {
+				state.builder.AddFunction(spv::OpFunctionCall, TypeU32Composite(state, components), result,
+				                          found->second.function, ctx.Arg(inst, 1), ctx.Arg(inst, inst.NumArgs() - 1),
+				                          binding_value);
+			} else {
+				state.builder.AddFunction(spv::OpFunctionCall, TypeU32Composite(state, components), result,
+				                          found->second.function, ctx.Arg(inst, 1), ctx.Arg(inst, 2), ctx.Arg(inst, 3),
+				                          ConstantU32(state, mem.offset), ctx.Arg(inst, inst.NumArgs() - 1),
+				                          binding_value);
+			}
 			return result;
 		}
 	}
@@ -3481,13 +4246,20 @@ void StoreLiveFormatted(ValueEmitContext& ctx, const IR::Inst& inst, const IR::M
 void StoreBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t components) {
 	auto& state = ctx.state;
 	const auto mem = ctx.Memory(inst);
-	if (const auto key = LiveFormatKeyFor(state, mem, components, true)) {
+	if (const auto key = LiveFormatKeyFor(state, inst, mem, components, true)) {
 		if (const auto found = state.live_format_helpers.find(*key); found != state.live_format_helpers.end()) {
 			const auto binding_value = PackLiveFormatBinding(state, *key, found->second.binding_type);
-			state.builder.AddFunction(spv::OpFunctionCall, TypeVoid(state), state.builder.AllocateId(),
-			                          found->second.function, ctx.Arg(inst, 1), ctx.Arg(inst, 2), ctx.Arg(inst, 3),
-			                          ConstantU32(state, mem.offset), ctx.Arg(inst, inst.NumArgs() - 2),
-			                          ctx.Arg(inst, inst.NumArgs() - 1), binding_value);
+			if (key->zero_offset) {
+				state.builder.AddFunction(spv::OpFunctionCall, TypeVoid(state), state.builder.AllocateId(),
+				                          found->second.function, ctx.Arg(inst, 1),
+				                          ctx.Arg(inst, inst.NumArgs() - 2), ctx.Arg(inst, inst.NumArgs() - 1),
+				                          binding_value);
+			} else {
+				state.builder.AddFunction(spv::OpFunctionCall, TypeVoid(state), state.builder.AllocateId(),
+				                          found->second.function, ctx.Arg(inst, 1), ctx.Arg(inst, 2), ctx.Arg(inst, 3),
+				                          ConstantU32(state, mem.offset), ctx.Arg(inst, inst.NumArgs() - 2),
+				                          ctx.Arg(inst, inst.NumArgs() - 1), binding_value);
+			}
 			return;
 		}
 	}
@@ -4088,15 +4860,25 @@ void DefineLiveBufferFormatDecoder(EmitterState& state) {
 			}
 			const uint32_t integer_one = (info.type == Type::Uint || info.type == Type::Sint) ? 1u : 0u;
 			const uint32_t unknown = (info.type == Type::Unknown || bits == 0u) ? 1u : 0u;
-			const uint32_t meta = bits | (offset << 6u) | (is_signed << 11u) | (mode << 12u) |
+			const uint32_t safe_bits = unknown != 0u ? 32u : bits;
+			const uint32_t lshift = 32u - safe_bits - offset;
+			const uint32_t right = 32u - safe_bits;
+			const uint32_t half_shift = mode == 3u ? (bits == 11u ? 4u : 5u) : 0u;
+			const uint32_t is_norm = mode == 1u ? 1u : 0u;
+			const uint32_t is_fp16 = mode >= 2u ? 1u : 0u;
+			const uint32_t clamp_neg1 = (mode == 1u && flag != 0u) ? 1u : 0u;
+			const uint32_t meta = safe_bits | (offset << 6u) | (is_signed << 11u) | (mode << 12u) |
 			                      (flag << 14u) | (integer_one << 15u) | (unknown << 16u);
+			const uint32_t pre = lshift | (right << 6u) | (half_shift << 12u) |
+			                     (is_signed << 16u) | (is_norm << 17u) | (is_fp16 << 18u) |
+			                     (clamp_neg1 << 19u) | (integer_one << 20u) | (unknown << 21u);
 			const float inv = static_cast<float>(1.0 / static_cast<double>(denom));
 			entries.push_back(state.builder.Constant(
 			    spv::OpConstantComposite, u4,
 			    ConstantU32(state, meta),
 			    ConstantU32(state, std::bit_cast<uint32_t>(denom)),
 			    ConstantU32(state, std::bit_cast<uint32_t>(inv)),
-			    ConstantU32(state, 0u)));
+			    ConstantU32(state, pre)));
 		}
 	}
 	const auto array_type = state.builder.Type(spv::OpTypeArray, u4, ConstantU32(state, format_count * 4u));
@@ -4104,55 +4886,123 @@ void DefineLiveBufferFormatDecoder(EmitterState& state) {
 	    TypePointer(state, spv::StorageClassPrivate, array_type), spv::StorageClassPrivate,
 	    state.builder.Constant(spv::OpConstantComposite, array_type, entries));
 	state.live_buffer_component_function = state.builder.AllocateId();
-	const auto meta = state.builder.AllocateId();
-	const auto denom_bits = state.builder.AllocateId();
-	const auto inv_bits = state.builder.AllocateId();
+	const auto s_lshift = state.builder.AllocateId();
+	const auto s_right = state.builder.AllocateId();
+	const auto s_half_shift = state.builder.AllocateId();
+	const auto s_is_signed = state.builder.AllocateId();
+	const auto s_is_norm = state.builder.AllocateId();
+	const auto s_is_fp16 = state.builder.AllocateId();
+	const auto s_clamp_neg1 = state.builder.AllocateId();
+	const auto denom = state.builder.AllocateId();
+	const auto inv = state.builder.AllocateId();
 	const auto raw = state.builder.AllocateId();
 	state.builder.AddName(state.live_buffer_component_function, "decode_live_buffer_component");
 	state.builder.AddFunction(spv::OpFunction, u32, state.live_buffer_component_function, SharedHelperControl(state),
-	                          state.builder.Type(spv::OpTypeFunction, u32, u32, u32, u32, u32));
-	state.builder.AddFunction(spv::OpFunctionParameter, u32, meta);
-	state.builder.AddFunction(spv::OpFunctionParameter, u32, denom_bits);
-	state.builder.AddFunction(spv::OpFunctionParameter, u32, inv_bits);
+	                          state.builder.Type(spv::OpTypeFunction, u32, u32, u32, u32, b, b, b, b, f32, f32, u32));
+	state.builder.AddFunction(spv::OpFunctionParameter, u32, s_lshift);
+	state.builder.AddFunction(spv::OpFunctionParameter, u32, s_right);
+	state.builder.AddFunction(spv::OpFunctionParameter, u32, s_half_shift);
+	state.builder.AddFunction(spv::OpFunctionParameter, b, s_is_signed);
+	state.builder.AddFunction(spv::OpFunctionParameter, b, s_is_norm);
+	state.builder.AddFunction(spv::OpFunctionParameter, b, s_is_fp16);
+	state.builder.AddFunction(spv::OpFunctionParameter, b, s_clamp_neg1);
+	state.builder.AddFunction(spv::OpFunctionParameter, f32, denom);
+	state.builder.AddFunction(spv::OpFunctionParameter, f32, inv);
 	state.builder.AddFunction(spv::OpFunctionParameter, u32, raw);
 	EmitLabel(state, state.builder.AllocateId());
-	const auto zero = ConstantU32(state, 0u);
-	const auto field = [&](uint32_t bit, uint32_t count) {
-		return EmitBitFieldUExtract(state, meta, ConstantU32(state, bit), ConstantU32(state, count));
-	};
-	const auto width = field(0u, 6u);
-	const auto offset = field(6u, 5u);
-	const auto is_signed = Binary(state, spv::OpINotEqual, b, field(11u, 1u), zero);
-	const auto mode = field(12u, 2u);
-	const auto flag = Binary(state, spv::OpINotEqual, b, field(14u, 1u), zero);
-	const auto uval = EmitBitFieldUExtract(state, raw, offset, width);
-	const auto sval = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpBitFieldSExtract, i32, sval, Unary(state, spv::OpBitcast, i32, raw), offset, width);
-	const auto extracted = Select(state, u32, is_signed, Unary(state, spv::OpBitcast, u32, sval), uval);
-	const auto fu = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpConvertUToF, f32, fu, uval);
-	const auto fs = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpConvertSToF, f32, fs, sval);
-	const auto r = Select(state, f32, is_signed, fs, fu);
-	const auto denom = Unary(state, spv::OpBitcast, f32, denom_bits);
-	const auto inv = Unary(state, spv::OpBitcast, f32, inv_bits);
+	const auto shifted = Binary(state, spv::OpShiftLeftLogical, u32, raw, s_lshift);
+	const auto uval = Binary(state, spv::OpShiftRightLogical, u32, shifted, s_right);
+	const auto sval = Binary(state, spv::OpShiftRightArithmetic, i32,
+	                         Unary(state, spv::OpBitcast, i32, shifted), s_right);
+	const auto extracted_i = Select(state, i32, s_is_signed, sval, Unary(state, spv::OpBitcast, i32, uval));
+	const auto extracted = Unary(state, spv::OpBitcast, u32, extracted_i);
+	const auto r = Unary(state, spv::OpConvertSToF, f32, extracted_i);
 	const auto q0 = Binary(state, spv::OpFMul, f32, r, inv);
 	state.builder.AddAnnotation(spv::OpDecorate, q0, spv::DecorationNoContraction);
 	const auto rem = EmitGlsl<GLSLstd450Fma, IR::Type::F32>(state, Unary(state, spv::OpFNegate, f32, q0), denom, r);
 	const auto q = EmitGlsl<GLSLstd450Fma, IR::Type::F32>(state, rem, inv, q0);
 	const auto neg_one = ConstantF32Value(state, -1.0f);
-	const auto clamped = Select(state, f32, AndCondition(state, flag, Binary(state, spv::OpFOrdLessThan, b, q, neg_one)),
+	const auto clamped = Select(state, f32, AndCondition(state, s_clamp_neg1, Binary(state, spv::OpFOrdLessThan, b, q, neg_one)),
 	                            neg_one, q);
 	const auto scale_norm_bits = EmitBitcastF32ToU32(state, clamped);
-	const auto half_bits = EmitBitcastF32ToU32(state, EmitF16BitsToF32(state, uval));
-	const auto ufloat_bits = EmitUFloatToF32Bits(state, uval, false, flag);
-	const auto low = Select(state, u32, Binary(state, spv::OpIEqual, b, mode, ConstantU32(state, 1u)),
-	                        scale_norm_bits, extracted);
-	const auto high = Select(state, u32, Binary(state, spv::OpIEqual, b, mode, ConstantU32(state, 3u)),
-	                         ufloat_bits, half_bits);
-	const auto result = Select(state, u32, Binary(state, spv::OpUGreaterThanEqual, b, mode, ConstantU32(state, 2u)),
-	                           high, low);
+	const auto half_bits = EmitBitcastF32ToU32(state, EmitF16BitsToF32(state,
+	                                           Binary(state, spv::OpShiftLeftLogical, u32, uval, s_half_shift)));
+	const auto low = Select(state, u32, s_is_norm, scale_norm_bits, extracted);
+	const auto result = Select(state, u32, s_is_fp16, half_bits, low);
 	state.builder.AddFunction(spv::OpReturnValue, result);
+	state.builder.AddFunction(spv::OpFunctionEnd);
+
+	const auto i4 = TypeI32Vector(state, 4);
+	const auto f4 = TypeF32Vector(state, 4);
+	const auto b4 = TypeBoolVector(state, 4);
+	const auto f2 = TypeF32Vector(state, 2);
+	const auto splat_f = [&](float value) {
+		const auto scalar = ConstantF32Value(state, value);
+		return state.builder.Constant(spv::OpConstantComposite, f4, scalar, scalar, scalar, scalar);
+	};
+	const auto glsl4 = [&](uint32_t type, GLSLstd450 opcode, auto... args) {
+		const auto id = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpExtInst, type, id, GlslStd450(state), opcode, args...);
+		return id;
+	};
+	state.live_buffer_vec4_function = state.builder.AllocateId();
+	const auto v_lshift = state.builder.AllocateId();
+	const auto v_right = state.builder.AllocateId();
+	const auto v_half_shift = state.builder.AllocateId();
+	const auto v_is_signed = state.builder.AllocateId();
+	const auto v_is_norm = state.builder.AllocateId();
+	const auto v_is_fp16 = state.builder.AllocateId();
+	const auto v_clamp_neg1 = state.builder.AllocateId();
+	const auto vdenom = state.builder.AllocateId();
+	const auto vinv = state.builder.AllocateId();
+	const auto vraw = state.builder.AllocateId();
+	state.builder.AddName(state.live_buffer_vec4_function, "decode_live_buffer_vec4");
+	state.builder.AddFunction(spv::OpFunction, u4, state.live_buffer_vec4_function, SharedHelperControl(state),
+	                          state.builder.Type(spv::OpTypeFunction, u4, u4, u4, u4, b4, b4, b4, b4, f4, f4, u4));
+	state.builder.AddFunction(spv::OpFunctionParameter, u4, v_lshift);
+	state.builder.AddFunction(spv::OpFunctionParameter, u4, v_right);
+	state.builder.AddFunction(spv::OpFunctionParameter, u4, v_half_shift);
+	state.builder.AddFunction(spv::OpFunctionParameter, b4, v_is_signed);
+	state.builder.AddFunction(spv::OpFunctionParameter, b4, v_is_norm);
+	state.builder.AddFunction(spv::OpFunctionParameter, b4, v_is_fp16);
+	state.builder.AddFunction(spv::OpFunctionParameter, b4, v_clamp_neg1);
+	state.builder.AddFunction(spv::OpFunctionParameter, f4, vdenom);
+	state.builder.AddFunction(spv::OpFunctionParameter, f4, vinv);
+	state.builder.AddFunction(spv::OpFunctionParameter, u4, vraw);
+	EmitLabel(state, state.builder.AllocateId());
+	const auto vshifted = Binary(state, spv::OpShiftLeftLogical, u4, vraw, v_lshift);
+	const auto vuval = Binary(state, spv::OpShiftRightLogical, u4, vshifted, v_right);
+	const auto vsval = Binary(state, spv::OpShiftRightArithmetic, i4,
+	                          Unary(state, spv::OpBitcast, i4, vshifted), v_right);
+	const auto vextracted_i = Select(state, i4, v_is_signed, vsval, Unary(state, spv::OpBitcast, i4, vuval));
+	const auto vextracted = Unary(state, spv::OpBitcast, u4, vextracted_i);
+	const auto vr = Unary(state, spv::OpConvertSToF, f4, vextracted_i);
+	const auto vq0 = Binary(state, spv::OpFMul, f4, vr, vinv);
+	state.builder.AddAnnotation(spv::OpDecorate, vq0, spv::DecorationNoContraction);
+	const auto vrem = glsl4(f4, GLSLstd450Fma, Unary(state, spv::OpFNegate, f4, vq0), vdenom, vr);
+	const auto vq = glsl4(f4, GLSLstd450Fma, vrem, vinv, vq0);
+	const auto vneg_one = splat_f(-1.0f);
+	const auto vclamped = Select(state, f4,
+	                             Binary(state, spv::OpLogicalAnd, b4, v_clamp_neg1,
+	                                    Binary(state, spv::OpFOrdLessThan, b4, vq, vneg_one)),
+	                             vneg_one, vq);
+	const auto vscale_norm_bits = Unary(state, spv::OpBitcast, u4, vclamped);
+	const auto vhalf_in = Binary(state, spv::OpShiftLeftLogical, u4, vuval, v_half_shift);
+	const auto unpack_pair = [&](uint32_t first) {
+		const auto lo = ExtractU32(state, vhalf_in, first);
+		const auto hi = ExtractU32(state, vhalf_in, first + 1u);
+		const auto packed = Binary(state, spv::OpBitwiseOr, u32, lo,
+		                           Binary(state, spv::OpShiftLeftLogical, u32, hi, ConstantU32(state, 16u)));
+		return glsl4(f2, GLSLstd450UnpackHalf2x16, packed);
+	};
+	const auto vlo_h = unpack_pair(0u);
+	const auto vhi_h = unpack_pair(2u);
+	const auto vhalf_f = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpVectorShuffle, f4, vhalf_f, vlo_h, vhi_h, 0u, 1u, 2u, 3u);
+	const auto vhalf_bits = Unary(state, spv::OpBitcast, u4, vhalf_f);
+	const auto vlow = Select(state, u4, v_is_norm, vscale_norm_bits, vextracted);
+	const auto vresult = Select(state, u4, v_is_fp16, vhalf_bits, vlow);
+	state.builder.AddFunction(spv::OpReturnValue, vresult);
 	state.builder.AddFunction(spv::OpFunctionEnd);
 }
 
@@ -4341,23 +5191,33 @@ void EmitLiveFormatHelpers(ValueEmitContext& ctx,
 		state.live_format_helpers.emplace(key, EmitterState::LiveFormatHelperEntry {function, binding_type});
 		const auto result_type = key.is_store ? TypeVoid(state) : TypeU32Composite(state, key.components);
 		const auto data_type = TypeU32Composite(state, key.components);
-		const auto signature = key.is_store
-		    ? state.builder.Type(spv::OpTypeFunction, result_type, u32, u32, u32, u32, data_type, boolean, binding_type)
-		    : state.builder.Type(spv::OpTypeFunction, result_type, u32, u32, u32, u32, boolean, binding_type);
+		const auto signature = key.zero_offset
+		    ? (key.is_store
+		           ? state.builder.Type(spv::OpTypeFunction, result_type, u32, data_type, boolean, binding_type)
+		           : state.builder.Type(spv::OpTypeFunction, result_type, u32, boolean, binding_type))
+		    : (key.is_store
+		           ? state.builder.Type(spv::OpTypeFunction, result_type, u32, u32, u32, u32, data_type, boolean, binding_type)
+		           : state.builder.Type(spv::OpTypeFunction, result_type, u32, u32, u32, u32, boolean, binding_type));
 		const auto name = std::string(key.is_store ? "store_live_formatted_b" : "load_live_formatted_b") +
 		                  std::to_string(binding) + "_" + std::to_string(key.data_bits) + "x" +
-		                  std::to_string(key.components) + (key.lane_half != 0u ? "_h1" : "");
+		                  std::to_string(key.components) + (key.lane_half != 0u ? "_h1" : "") +
+		                  (key.zero_offset ? "_z0" : "");
 		const auto control = spv::FunctionControlMaskNone;
 		state.builder.AddName(function, name.c_str());
 		state.builder.AddFunction(spv::OpFunction, result_type, function, control, signature);
 		const auto index = state.builder.AllocateId();
-		const auto voffset = state.builder.AllocateId();
-		const auto soffset = state.builder.AllocateId();
-		const auto inst_offset = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpFunctionParameter, u32, index);
-		state.builder.AddFunction(spv::OpFunctionParameter, u32, voffset);
-		state.builder.AddFunction(spv::OpFunctionParameter, u32, soffset);
-		state.builder.AddFunction(spv::OpFunctionParameter, u32, inst_offset);
+		uint32_t voffset = 0u;
+		uint32_t soffset = 0u;
+		uint32_t inst_offset = 0u;
+		if (!key.zero_offset) {
+			voffset = state.builder.AllocateId();
+			soffset = state.builder.AllocateId();
+			inst_offset = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpFunctionParameter, u32, voffset);
+			state.builder.AddFunction(spv::OpFunctionParameter, u32, soffset);
+			state.builder.AddFunction(spv::OpFunctionParameter, u32, inst_offset);
+		}
 		const uint32_t data = key.is_store ? state.builder.AllocateId() : 0u;
 		if (key.is_store) state.builder.AddFunction(spv::OpFunctionParameter, data_type, data);
 		const auto active = state.builder.AllocateId();
@@ -4375,7 +5235,10 @@ void EmitLiveFormatHelpers(ValueEmitContext& ctx,
 		state.live_formats.assign(size, {});
 		state.runtime_formats.clear();
 
-		const BufferAddressArgs addr_args {index, voffset, soffset, inst_offset};
+		const auto zero_arg = key.zero_offset ? ConstantU32(state, 0u) : 0u;
+		const BufferAddressArgs addr_args = key.zero_offset
+		                                        ? BufferAddressArgs {index, zero_arg, zero_arg, zero_arg}
+		                                        : BufferAddressArgs {index, voffset, soffset, inst_offset};
 		const auto prepare = [&]() {
 			UnpackLiveFormatBinding(state, shape, binding_param);
 			state.builder.BeginFunctionPrologue();
@@ -4401,13 +5264,33 @@ void EmitLiveFormatHelpers(ValueEmitContext& ctx,
 			});
 			state.builder.AddFunction(spv::OpReturn);
 		} else {
-			const auto result = EmitValueOrDefaultIfCondition(
-			    state, active, result_type, ConstantU32CompositeZero(state, key.components), [&]() {
-				    const auto [mem, resource] = prepare();
-				    if (resource.object_pointer == 0u) return ConstantU32CompositeZero(state, key.components);
-				    return LoadLiveFormatted(ctx, dummy_inst, mem, resource, key.components, addr_args);
-			    });
-			state.builder.AddFunction(spv::OpReturnValue, result);
+			const auto& buf_info = state.program.info.buffers[key.resource];
+			const bool can_speculate =
+			    state.profile.select_guarded_loads && state.profile.robust_buffer_access &&
+			    !buf_info.written && !buf_info.atomic && buf_info.indirect_root != key.resource && !key.coherent;
+			if (can_speculate) {
+				const auto [mem, resource] = prepare();
+				if (resource.object_pointer == 0u) {
+					state.builder.AddFunction(spv::OpReturnValue, ConstantU32CompositeZero(state, key.components));
+				} else if (!resource.physical && !resource.non_uniform) {
+					const auto result = LoadLiveFormatted(ctx, dummy_inst, mem, resource, key.components, addr_args, active);
+					state.builder.AddFunction(spv::OpReturnValue, result);
+				} else {
+					const auto result = EmitValueOrDefaultIfCondition(
+					    state, active, result_type, ConstantU32CompositeZero(state, key.components), [&]() {
+						    return LoadLiveFormatted(ctx, dummy_inst, mem, resource, key.components, addr_args);
+					    });
+					state.builder.AddFunction(spv::OpReturnValue, result);
+				}
+			} else {
+				const auto result = EmitValueOrDefaultIfCondition(
+				    state, active, result_type, ConstantU32CompositeZero(state, key.components), [&]() {
+					    const auto [mem, resource] = prepare();
+					    if (resource.object_pointer == 0u) return ConstantU32CompositeZero(state, key.components);
+					    return LoadLiveFormatted(ctx, dummy_inst, mem, resource, key.components, addr_args);
+				    });
+				state.builder.AddFunction(spv::OpReturnValue, result);
+			}
 		}
 		state.builder.AddFunction(spv::OpFunctionEnd);
 	}
@@ -4458,7 +5341,7 @@ void DefineIndirectBufferLoads(ValueEmitContext& ctx) {
 			}
 			if (memory.kind != IR::ResourceKind::Buffer) continue;
 			if (access == IR::BufferAccess::Read || access == IR::BufferAccess::Write) {
-				if (auto key = LiveFormatKeyFor(state, memory, components, access == IR::BufferAccess::Write)) {
+				if (auto key = LiveFormatKeyFor(state, inst, memory, components, access == IR::BufferAccess::Write)) {
 					if (++live_format_counts[*key] >= 2u) {
 						outline_live_format = true;
 					}

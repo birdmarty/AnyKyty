@@ -2754,6 +2754,147 @@ void RuntimeFormatLoads16(const Gpu& gpu) {
 			}
 		}
 	}
+	alignas(256) static constexpr std::array<uint32_t, 4> wrap_in {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+	alignas(256) static std::array<uint32_t, 8> wrap_out {};
+	const auto raw_in_desc  = BufferDescriptor(wrap_in.data(), 16u, 0u, 0xfacu | (1u << 24u) | (3u << 28u));
+	const auto raw_out_desc = BufferDescriptor(wrap_out.data(), 32u, 0u, 0xfacu | (20u << 12u) | (1u << 24u) | (3u << 28u));
+	const std::array<uint32_t, 9> inline_wrap_code {
+	    0x7e0202ffu, 0xfffffffcu,
+	    0xe00c1000u, 0x80000201u,
+	    0xbf8c3f70u,
+	    0x7e020280u,
+	    0xe0781000u, 0x80010201u,
+	    0xbf810000u,
+	};
+	const std::array<uint32_t, 16> hoisted_vec_wrap_code {
+	    0x7e0202ffu, 0xfffffffcu,
+	    0x7e0402ffu, 0xfffffff8u,
+	    0xe00c1000u, 0x80000401u,
+	    0xe00c1000u, 0x80000802u,
+	    0xbf8c3f70u,
+	    0x7e020280u,
+	    0xe0781000u, 0x80010401u,
+	    0x7e020290u,
+	    0xe0781000u, 0x80010801u,
+	    0xbf810000u,
+	};
+	const std::array<uint32_t, 16> hoisted_one_wrap_code {
+	    0x7e0202ffu, 0xfffffffcu,
+	    0x7e0402ffu, 0xfffffff8u,
+	    0xe0001008u, 0x80000401u,
+	    0xe0001008u, 0x80000802u,
+	    0xbf8c3f70u,
+	    0x7e020280u,
+	    0xe0701000u, 0x80010401u,
+	    0x7e020284u,
+	    0xe0701000u, 0x80010801u,
+	    0xbf810000u,
+	};
+	struct WrapCase {
+		const char*               name;
+		std::span<const uint32_t> code;
+		uint32_t                  dwords;
+	};
+	const std::array<WrapCase, 3> wrap_cases {{
+	    {"live format raw inline voffset wrap", inline_wrap_code, 4u},
+	    {"live format raw hoisted vec4 voffset wrap", hoisted_vec_wrap_code, 8u},
+	    {"live format raw hoisted scalar off0 wrap", hoisted_one_wrap_code, 2u},
+	}};
+	for (const auto& wc: wrap_cases) {
+		wrap_out.fill(0xdeadbeefu);
+		bool     runtime_read = false;
+		Dispatch dispatch;
+		dispatch.name               = wc.name;
+		dispatch.code               = wc.code;
+		dispatch.threads            = 1u;
+		dispatch.specialize_buffers = false;
+		dispatch.runtime_read       = &runtime_read;
+		dispatch.user_data          = TwoBuffers(raw_in_desc, raw_out_desc);
+		Require(Run(gpu, dispatch), std::string(wc.name) + ": dispatch did not run");
+		Check(runtime_read, std::string(wc.name) + ": format was read at run time");
+		for (uint32_t i = 0; i < wc.dwords; ++i) {
+			Check(wrap_out[i] == 0u, std::string(wc.name) + ": dword " + std::to_string(i) + " got " +
+			                             Hex(wrap_out[i]) + ", expected 0");
+		}
+	}
+	const std::array<uint32_t, 9> unaligned_vec_code {
+	    0x7e020282u,
+	    0xe00c1000u, 0x80000201u,
+	    0xbf8c3f70u,
+	    0x7e020280u,
+	    0xe0781000u, 0x80010201u,
+	    0xbf810000u,
+	    0xbf800000u,
+	};
+	const std::array<uint32_t, 9> unaligned_one_code {
+	    0x7e020283u,
+	    0xe0001000u, 0x80000201u,
+	    0xbf8c3f70u,
+	    0x7e020280u,
+	    0xe0701000u, 0x80010201u,
+	    0xbf810000u,
+	    0xbf800000u,
+	};
+	const std::array<uint32_t, 16> hoisted_unaligned_vec_code {
+	    0x7e020282u,
+	    0x7e040283u,
+	    0xe00c1000u, 0x80000401u,
+	    0xe00c1000u, 0x80000802u,
+	    0xbf8c3f70u,
+	    0x7e020280u,
+	    0xe0781000u, 0x80010401u,
+	    0x7e020290u,
+	    0xe0781000u, 0x80010801u,
+	    0xbf810000u,
+	    0xbf800000u,
+	    0xbf800000u,
+	};
+	const std::array<uint32_t, 16> hoisted_unaligned_one_code {
+	    0x7e020282u,
+	    0x7e040283u,
+	    0xe0001000u, 0x80000401u,
+	    0xe0001000u, 0x80000802u,
+	    0xbf8c3f70u,
+	    0x7e020280u,
+	    0xe0701000u, 0x80010401u,
+	    0x7e020284u,
+	    0xe0701000u, 0x80010801u,
+	    0xbf810000u,
+	    0xbf800000u,
+	    0xbf800000u,
+	};
+	struct UnalignedCase {
+		const char*               name;
+		std::span<const uint32_t> code;
+		uint32_t                  dwords;
+	};
+	const std::array<UnalignedCase, 4> unaligned_cases {{
+	    {"live format raw unaligned vec4 voffset", unaligned_vec_code, 4u},
+	    {"live format raw unaligned scalar voffset", unaligned_one_code, 1u},
+	    {"live format raw hoisted unaligned vec4 voffset", hoisted_unaligned_vec_code, 8u},
+	    {"live format raw hoisted unaligned scalar voffset", hoisted_unaligned_one_code, 2u},
+	}};
+	for (const auto& uc: unaligned_cases) {
+		wrap_out.fill(0xdeadbeefu);
+		bool     runtime_read = false;
+		Dispatch dispatch;
+		dispatch.name               = uc.name;
+		dispatch.code               = uc.code;
+		dispatch.threads            = 1u;
+		dispatch.specialize_buffers = false;
+		dispatch.runtime_read       = &runtime_read;
+		dispatch.user_data          = TwoBuffers(raw_in_desc, raw_out_desc);
+		Require(Run(gpu, dispatch), std::string(uc.name) + ": dispatch did not run");
+		Check(runtime_read, std::string(uc.name) + ": format was read at run time");
+		for (uint32_t i = 0; i < uc.dwords; ++i) {
+			const uint32_t expected = (uc.dwords == 4u && i == 3u) ? 0u
+			                          : (uc.dwords == 8u)         ? ((i % 4u) == 3u ? 0u : wrap_in[i % 4u])
+			                          : (uc.dwords == 2u)         ? wrap_in[0]
+			                                                      : wrap_in[i];
+			Check(wrap_out[i] == expected, std::string(uc.name) + ": dword " + std::to_string(i) + " got " +
+			                                   Hex(wrap_out[i]) + ", expected " + Hex(expected));
+		}
+	}
 }
 
 void RuntimeSwizzledAddressing(const Gpu& gpu) {

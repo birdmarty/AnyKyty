@@ -973,12 +973,12 @@ void CheckLiveFormattedComputeDecoder() {
 	for (const auto& inst: instructions) {
 		if (inst.op != spv::OpName || inst.words.size() < 3u) continue;
 		const auto name = ReadSpirvString(inst.words.subspan(2u));
-		if (name == "decode_live_buffer_component") decoder_id = inst.words[1];
+		if (name == "decode_live_buffer_component" || name == "decode_live_buffer_vec4") decoder_id = inst.words[1];
 		if (name == "convert_buffer_component" || name == "decode_formatted_element") has_legacy = true;
 	}
-	Check(decoder_id != 0u, "live formatted decoder: emits decode_live_buffer_component");
+	Check(decoder_id != 0u, "live formatted decoder: emits live buffer decoder");
 	Check(!has_legacy, "live formatted decoder: omits legacy switch-based decoders");
-	size_t labels = 0, switches = 0, cond_branches = 0;
+	size_t labels = 0, switches = 0, cond_branches = 0, convert_u_to_f = 0;
 	bool   inside = false;
 	for (const auto& inst: instructions) {
 		if (inst.op == spv::OpFunction && inst.words.size() >= 3u && inst.words[2] == decoder_id) inside = true;
@@ -986,10 +986,14 @@ void CheckLiveFormattedComputeDecoder() {
 		labels += inst.op == spv::OpLabel ? 1u : 0u;
 		switches += inst.op == spv::OpSwitch ? 1u : 0u;
 		cond_branches += inst.op == spv::OpBranchConditional ? 1u : 0u;
+		convert_u_to_f += inst.op == spv::OpConvertUToF ? 1u : 0u;
 		if (inst.op == spv::OpFunctionEnd) break;
 	}
 	Check(labels == 1u && switches == 0u && cond_branches == 0u,
 	      "live formatted decoder: helper is single-block and branchless");
+	Check(convert_u_to_f == 0u,
+	      "live formatted decoder: helper unifies signed float conversion (ConvertUToF=" +
+	          std::to_string(convert_u_to_f) + ")");
 	size_t module_switches = 0;
 	bool   has_subword_cap = false;
 	for (const auto& inst: instructions) {
@@ -1153,6 +1157,168 @@ void CheckLiveFormattedOutlining() {
 	Check(store_calls == 4u, "live formatted outlining: calls store helper 4 times");
 	std::printf("%s: live formatted outlining: load_calls=%zu store_calls=%zu words=%zu\n",
 	            g_name, load_calls, store_calls, compiled.spirv.size());
+}
+
+void CheckLiveFormattedVectorizedV3Helper() {
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	const std::vector<uint32_t> plan_user_data(16, 0u);
+	const std::vector<uint32_t> code {
+	    0x34020082u,
+	    0x34140083u,
+	    0xe0082000u, 0x80000201u,
+	    0xe0082000u, 0x8000060au,
+	    0xbf8c0000u,
+	    0xe0182000u, 0x80010201u,
+	    0xe0182000u, 0x8001060au,
+	    0xbf810000u,
+	};
+	Recompiler::Spirv::Profile profile;
+	profile.robust_buffer_access = true;
+	profile.select_guarded_loads = true;
+	Recompiler::CompileOptions options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = 64;
+	options.shader_hash        = 0x51a4u;
+	options.dump_ir            = false;
+	options.emit_debug_info    = true;
+	options.user_data          = plan_user_data;
+	options.input_info.compute = &info;
+	options.profile            = &profile;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	const auto plan       = IR::ExtractResourcePlan(translated.program);
+	std::array<uint32_t, 16> user {};
+	user[0] = static_cast<uint32_t>(TextureA);
+	user[1] = static_cast<uint32_t>(TextureA >> 32u) & 0xffffu;
+	user[2] = 512u;
+	user[3] = 0xfacu | (Format8888 << 12u) | (1u << 24u) | (3u << 28u);
+	user[4] = static_cast<uint32_t>(TextureB);
+	user[5] = static_cast<uint32_t>(TextureB >> 32u) & 0xffffu;
+	user[6] = 512u;
+	user[7] = 0xfacu | (Format8888 << 12u) | (1u << 24u) | (3u << 28u);
+	const IR::SrtRuntime       runtime {.user_data = user, .runtime_compute_buffer_addresses = true};
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization specialization;
+	Check(IR::MaterializeResources(plan, runtime, snapshot, specialization),
+	      "live formatted v3 helper: runtime compute buffer materializes");
+	const auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0);
+	Check(!compiled.spirv.empty(), "live formatted v3 helper: the module compiles");
+	if (compiled.spirv.empty()) return;
+	bool       valid    = false;
+	const auto messages = ValidationMessages(compiled.spirv, valid);
+	Check(valid, "live formatted v3 helper: the module validates: " + messages);
+	const auto instructions = Parse(compiled.spirv);
+	uint32_t   load_helper  = 0;
+	std::string load_name;
+	for (const auto& inst: instructions) {
+		if (inst.op != spv::OpName || inst.words.size() < 3u) continue;
+		const auto name = ReadSpirvString(inst.words.subspan(2u));
+		if (name.starts_with("load_live_formatted_")) {
+			load_helper = inst.words[1];
+			load_name   = name;
+		}
+	}
+	Check(load_helper != 0u && load_name.ends_with("_z0"),
+	      "live formatted v3 helper: emits _z0 specialized load helper");
+	size_t shuffles = 0, loads = 0, helper_insts = 0;
+	bool   inside = false;
+	for (const auto& inst: instructions) {
+		if (inst.op == spv::OpFunction && inst.words.size() >= 3u && inst.words[2] == load_helper) inside = true;
+		if (!inside) continue;
+		++helper_insts;
+		shuffles += inst.op == spv::OpVectorShuffle ? 1u : 0u;
+		loads += inst.op == spv::OpLoad ? 1u : 0u;
+		if (inst.op == spv::OpFunctionEnd) break;
+	}
+	Check(shuffles >= 1u && loads == 3u && helper_insts <= 110u,
+	      "live formatted v3 helper: vectorized helper (shuffles=" + std::to_string(shuffles) +
+	          ", loads=" + std::to_string(loads) + ", insts=" + std::to_string(helper_insts) + ")");
+	std::printf("%s: live formatted v3 helper: name=%s shuffles=%zu loads=%zu insts=%zu words=%zu\n",
+	            g_name, load_name.c_str(), shuffles, loads, helper_insts, compiled.spirv.size());
+}
+
+void CheckLiveFormattedZeroOffsetHelper() {
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	const std::vector<uint32_t> plan_user_data(16, 0u);
+	const std::vector<uint32_t> code {
+	    0x34020082u,
+	    0x34140083u,
+	    0xe00c2000u, 0x80000201u,
+	    0xe00c2000u, 0x8000060au,
+	    0xbf8c0000u,
+	    0xe01c2000u, 0x80010201u,
+	    0xe01c2000u, 0x8001060au,
+	    0xbf810000u,
+	};
+	Recompiler::CompileOptions options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = 64;
+	options.shader_hash        = 0x51a3u;
+	options.dump_ir            = false;
+	options.emit_debug_info    = true;
+	options.user_data          = plan_user_data;
+	options.input_info.compute = &info;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	const auto plan       = IR::ExtractResourcePlan(translated.program);
+	std::array<uint32_t, 16> user {};
+	user[0] = static_cast<uint32_t>(TextureA);
+	user[1] = static_cast<uint32_t>(TextureA >> 32u) & 0xffffu;
+	user[2] = 512u;
+	user[3] = 0xfacu | (Format8888 << 12u) | (1u << 24u) | (3u << 28u);
+	user[4] = static_cast<uint32_t>(TextureB);
+	user[5] = static_cast<uint32_t>(TextureB >> 32u) & 0xffffu;
+	user[6] = 512u;
+	user[7] = 0xfacu | (Format8888 << 12u) | (1u << 24u) | (3u << 28u);
+	const IR::SrtRuntime       runtime {.user_data = user, .runtime_compute_buffer_addresses = true};
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization specialization;
+	Check(IR::MaterializeResources(plan, runtime, snapshot, specialization),
+	      "live formatted zero-offset helper: runtime compute buffer materializes");
+	const auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0);
+	Check(!compiled.spirv.empty(), "live formatted zero-offset helper: the module compiles");
+	if (compiled.spirv.empty()) return;
+	bool       valid    = false;
+	const auto messages = ValidationMessages(compiled.spirv, valid);
+	Check(valid, "live formatted zero-offset helper: the module validates: " + messages);
+	const auto instructions = Parse(compiled.spirv);
+	uint32_t   load_helper  = 0;
+	std::string load_name;
+	for (const auto& inst: instructions) {
+		if (inst.op != spv::OpName || inst.words.size() < 3u) continue;
+		const auto name = ReadSpirvString(inst.words.subspan(2u));
+		if (name.starts_with("load_live_formatted_")) {
+			load_helper = inst.words[1];
+			load_name   = name;
+		}
+	}
+	Check(load_helper != 0u && load_name.ends_with("_z0"),
+	      "live formatted zero-offset helper: emits _z0 specialized load helper");
+	size_t load_calls = 0;
+	size_t bad_arity  = 0;
+	for (const auto& inst: instructions) {
+		if (inst.op != spv::OpFunctionCall || inst.words.size() < 4u) continue;
+		if (inst.words[3] == load_helper) {
+			++load_calls;
+			if (inst.words.size() != 7u) ++bad_arity;
+		}
+	}
+	Check(load_calls == 2u && bad_arity == 0u,
+	      "live formatted zero-offset helper: calls _z0 helper with 3 arguments");
+	std::printf("%s: live formatted zero-offset helper: name=%s calls=%zu words=%zu\n",
+	            g_name, load_name.c_str(), load_calls, compiled.spirv.size());
 }
 
 void CheckImageHeapOutlining() {
@@ -1633,15 +1799,20 @@ void CheckLiveFormattedOutliningControlAndSetup() {
 	user[7] = 0xfacu | (Format8888 << 12u) | (1u << 24u) | (3u << 28u);
 	const IR::SrtRuntime runtime {.user_data = user, .runtime_compute_buffer_addresses = true};
 
-	auto compile_code = [&](const std::vector<uint32_t>& code, uint64_t hash) {
+	auto compile_code = [&](const std::vector<uint32_t>& code, uint64_t hash,
+	                        bool robust_buffer_access = true, bool select_guarded_loads = true) {
+		Recompiler::Spirv::Profile profile;
+		profile.robust_buffer_access = robust_buffer_access;
+		profile.select_guarded_loads = select_guarded_loads;
 		Recompiler::CompileOptions options;
-		options.stage              = ShaderType::Compute;
-		options.wave_size          = 64;
-		options.shader_hash        = hash;
-		options.dump_ir            = false;
-		options.emit_debug_info    = true;
-		options.user_data          = plan_user_data;
-		options.input_info.compute = &info;
+		options.stage                         = ShaderType::Compute;
+		options.wave_size                     = 64;
+		options.shader_hash                   = hash;
+		options.dump_ir                       = false;
+		options.emit_debug_info               = true;
+		options.user_data                     = plan_user_data;
+		options.input_info.compute            = &info;
+		options.profile                       = &profile;
 		const auto                 source     = Recompiler::PrepareShaderSource(code, options);
 		auto                       translated = Recompiler::TranslateProgram(source.decoded, options);
 		const auto                 plan       = IR::ExtractResourcePlan(translated.program);
@@ -1667,25 +1838,69 @@ void CheckLiveFormattedOutliningControlAndSetup() {
 		    0xe01c1020u, 0x80010a01u, 0xe01c1030u, 0x80010e01u,
 		    0xbf810000u,
 		};
+		for (const auto& [robust, select_guarded, label]:
+		     std::array<std::tuple<bool, bool, const char*>, 2> {{
+		         {false, true, "robust_buffer_access=false"},
+		         {true, false, "select_guarded_loads=false"},
+		     }}) {
+			const auto spirv = compile_code(code, robust ? 0x51b0u : 0x51b1u, robust, select_guarded);
+			const auto insts = Parse(spirv);
+			const auto names = FunctionNames(insts);
+			uint32_t   load_fn = 0;
+			for (const auto& [id, name]: names) {
+				if (name.starts_with("load_live_formatted_")) load_fn = id;
+			}
+			Check(load_fn != 0u, std::string("live formatted guard (") + label + "): load_live_formatted emitted");
+			if (load_fn != 0u) {
+				Check(CountOpInFunction(insts, load_fn, spv::OpBranchConditional) > 0u &&
+				          FunctionBranchesBeforeLoad(insts, load_fn),
+				      std::string("live formatted guard (") + label + "): read-only load stays branch-guarded");
+			}
+		}
+	}
+
+	{
+		const std::vector<uint32_t> code {
+		    0x34020082u,
+		    0xe00c1000u, 0x80000201u, 0xe00c1010u, 0x80000601u,
+		    0xe00c1020u, 0x80000a01u, 0xe00c1030u, 0x80000e01u,
+		    0xbf8c0000u,
+		    0xe01c1000u, 0x80010201u, 0xe01c1010u, 0x80010601u,
+		    0xe01c1020u, 0x80010a01u, 0xe01c1030u, 0x80010e01u,
+		    0xbf810000u,
+		};
 		const auto spirv    = compile_code(code, 0x51a4u);
 		const auto insts    = Parse(spirv);
 		const auto names    = FunctionNames(insts);
 		const auto controls = FunctionControls(insts);
-		uint32_t   load_fn = 0, store_fn = 0, decode_fn = 0, encode_fn = 0;
+		uint32_t   load_fn = 0, store_fn = 0, decode_fn = 0, decode_vec4_fn = 0, encode_fn = 0;
 		for (const auto& [id, name]: names) {
 			if (name.starts_with("load_live_formatted_")) load_fn = id;
 			if (name.starts_with("store_live_formatted_")) store_fn = id;
 			if (name == "decode_live_buffer_component") decode_fn = id;
+			if (name == "decode_live_buffer_vec4") decode_vec4_fn = id;
 			if (name == "encode_formatted_buffer_d32") encode_fn = id;
 		}
-		Check(load_fn != 0u && store_fn != 0u && decode_fn != 0u && encode_fn != 0u,
+		Check(load_fn != 0u && store_fn != 0u && decode_vec4_fn != 0u && encode_fn != 0u,
 		      "live formatted control (4 calls): expected helpers emitted");
+		Check(controls.at(decode_vec4_fn) == spv::FunctionControlMaskNone,
+		      "live formatted control (4 calls): decode_live_buffer_vec4 is not DontInline");
+		Check(CountOpInFunction(insts, decode_vec4_fn, spv::OpLabel) == 1u &&
+		          CountOpInFunction(insts, decode_vec4_fn, spv::OpSwitch) == 0u &&
+		          CountOpInFunction(insts, decode_vec4_fn, spv::OpBranchConditional) == 0u,
+		      "live formatted control (4 calls): decode_live_buffer_vec4 is single-block and branchless");
+		Check(CountOpInFunction(insts, load_fn, spv::OpLabel) <= 4u,
+		      "live formatted control (4 calls): load_live_formatted is compact (<=4 blocks)");
+		Check(CountOpInFunction(insts, load_fn, spv::OpUDiv) == 0u,
+		      "live formatted control (4 calls): load_live_formatted emits 0 OpUDiv");
 		Check(controls.at(load_fn) == spv::FunctionControlMaskNone,
 		      "live formatted control (4 calls): load_live_formatted is MaskNone");
 		Check(controls.at(store_fn) == spv::FunctionControlMaskNone,
 		      "live formatted control (4 calls): store_live_formatted is MaskNone");
-		Check(controls.at(decode_fn) == spv::FunctionControlMaskNone,
-		      "live formatted control (4 calls): decode_live_buffer_component is not DontInline");
+		if (decode_fn != 0u) {
+			Check(controls.at(decode_fn) == spv::FunctionControlMaskNone,
+			      "live formatted control (4 calls): decode_live_buffer_component is not DontInline");
+		}
 		Check(controls.at(encode_fn) == spv::FunctionControlMaskNone,
 		      "live formatted control (4 calls): encode_formatted_buffer_d32 is not DontInline");
 		Check(CountOpInFunction(insts, load_fn, spv::OpUMod) == 0u,
@@ -1696,10 +1911,35 @@ void CheckLiveFormattedOutliningControlAndSetup() {
 		      "live formatted control (4 calls): load_live_formatted hoists setup loads");
 		Check(CountSetupLoadsInFunction(insts, store_fn) == 0u,
 		      "live formatted control (4 calls): store_live_formatted hoists setup loads");
-		Check(FunctionBranchesBeforeLoad(insts, load_fn),
-		      "live formatted control (4 calls): load_live_formatted guards setup behind active");
+		Check(CountOpInFunction(insts, load_fn, spv::OpBranchConditional) == 0u &&
+		          CountOpInFunction(insts, load_fn, spv::OpPhi) == 0u,
+		      "live formatted control (4 calls): read-only load_live_formatted is branchless");
 		Check(FunctionBranchesBeforeLoad(insts, store_fn),
 		      "live formatted control (4 calls): store_live_formatted guards setup behind active");
+	}
+	{
+		const std::vector<uint32_t> code {
+		    0x34020082u,
+		    0xe00c1000u, 0x80000201u, 0xe00c1010u, 0x80000601u,
+		    0xe00c1020u, 0x80000a01u, 0xe00c1030u, 0x80000e01u,
+		    0xbf8c0000u,
+		    0xe01c1000u, 0x80000201u,
+		    0xe01c1000u, 0x80010201u, 0xe01c1010u, 0x80010601u,
+		    0xe01c1020u, 0x80010a01u, 0xe01c1030u, 0x80010e01u,
+		    0xbf810000u,
+		};
+		const auto spirv = compile_code(code, 0x51a5u);
+		const auto insts = Parse(spirv);
+		const auto names = FunctionNames(insts);
+		uint32_t   load_fn = 0;
+		for (const auto& [id, name]: names) {
+			if (name.starts_with("load_live_formatted_")) load_fn = id;
+		}
+		Check(load_fn != 0u, "live formatted control (RW): load_live_formatted helper emitted");
+		if (load_fn != 0u) {
+			Check(CountOpInFunction(insts, load_fn, spv::OpBranchConditional) > 0u,
+			      "live formatted control (RW): RW load_live_formatted keeps conditional guards");
+		}
 	}
 	{
 		const std::vector<uint32_t> code {
@@ -1727,6 +1967,29 @@ void CheckLiveFormattedOutliningControlAndSetup() {
 	}
 	{
 		const std::vector<uint32_t> code {
+		    0x34020082u,
+		    0xe0041000u, 0x80000201u, 0xe0041010u, 0x80000401u,
+		    0xe0041020u, 0x80000601u, 0xe0041030u, 0x80000801u,
+		    0xbf8c0000u,
+		    0xe01c1000u, 0x80010201u,
+		    0xbf810000u,
+		};
+		const auto spirv = compile_code(code, 0x51a9u);
+		const auto insts = Parse(spirv);
+		const auto names = FunctionNames(insts);
+		uint32_t   load_fn = 0;
+		for (const auto& [id, name]: names) {
+			if (name.starts_with("load_live_formatted_")) load_fn = id;
+		}
+		Check(load_fn != 0u, "live formatted 2-component: emits load_live_formatted");
+		if (load_fn != 0u) {
+			Check(CountOpInFunction(insts, load_fn, spv::OpBranchConditional) == 0u &&
+			          CountOpInFunction(insts, load_fn, spv::OpPhi) == 0u,
+			      "live formatted 2-component: read-only load_live_formatted is branchless");
+		}
+	}
+	{
+		const std::vector<uint32_t> code {
 		    0x34020082u, 0x7e040280u,
 		    0xe00c1000u, 0x80000601u, 0x4a040506u,
 		    0xe00c1010u, 0x80000601u, 0x4a040506u,
@@ -1747,14 +2010,14 @@ void CheckLiveFormattedOutliningControlAndSetup() {
 		uint32_t   load_fn = 0, decode_fn = 0;
 		for (const auto& [id, name]: names) {
 			if (name.starts_with("load_live_formatted_")) load_fn = id;
-			if (name == "decode_live_buffer_component") decode_fn = id;
+			if (name == "decode_live_buffer_component" || name == "decode_live_buffer_vec4") decode_fn = id;
 		}
 		Check(load_fn != 0u && decode_fn != 0u, "live formatted control (8 calls): helpers emitted");
 		if (load_fn != 0u && decode_fn != 0u) {
 			Check(controls.at(load_fn) == spv::FunctionControlMaskNone,
 			      "live formatted control (8 calls): load_live_formatted stays MaskNone");
 			Check(controls.at(decode_fn) == spv::FunctionControlMaskNone,
-			      "live formatted control (8 calls): decode_live_buffer_component stays MaskNone");
+			      "live formatted control (8 calls): live buffer decoder stays MaskNone");
 			Check(CountOpInFunction(insts, load_fn, spv::OpUMod) == 0u,
 			      "live formatted control (8 calls): load_live_formatted emits 0 OpUMod");
 			Check(CountSetupLoadsInFunction(insts, load_fn) == 0u,
@@ -2545,6 +2808,8 @@ int main() {
 		CheckFoldedRawSwizzleAndZeroSoffsetBounds();
 		CheckBranchlessRobustRawLoad();
 		CheckLiveFormattedOutlining();
+		CheckLiveFormattedZeroOffsetHelper();
+		CheckLiveFormattedVectorizedV3Helper();
 		CheckImageHeapOutlining();
 		CheckLiveFormattedOutliningDualLane();
 		CheckImageHeapOutliningD16();
