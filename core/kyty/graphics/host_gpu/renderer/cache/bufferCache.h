@@ -454,6 +454,7 @@ public:
 	[[nodiscard]] bool IndirectWritesPending() const noexcept { return !MayMarkAhead(); }
 	void NoteDeviceAddressUse(BdaWriteTracking tracking = BdaWriteTracking::Unknown) noexcept {
 		if (tracking != BdaWriteTracking::ExplicitRanges) NoteHeapShaderWrites();
+		if (m_known_gpu_write_count.load(std::memory_order_acquire) != 0) ClearKnownGpuWrites();
 		m_device_address_pending = true;
 		NoteDeviceAddressWriteTick();
 		m_device_address_epoch.fetch_add(1, std::memory_order_release);
@@ -580,6 +581,9 @@ private:
 	void NoteWrite(uint64_t vaddr, uint64_t size, HeapWriteSource writer = HeapWriteSource::Immediate) {
 		InvalidateAheadMirror(vaddr, size);
 		InvalidateGpuOrderedLabels(vaddr, size);
+		if (size != 0 && m_known_gpu_write_count.load(std::memory_order_acquire) != 0) {
+			InvalidateKnownGpuWrites(vaddr, size);
+		}
 		if (size != 0 && m_wait_label_count != 0) {
 			const uint64_t begin = vaddr >= 3u ? vaddr - 3u : 0u;
 			const uint64_t end   = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
@@ -1062,6 +1066,7 @@ private:
 	std::vector<uint64_t>                      m_region_forces;
 	void NoteUpload(uint64_t address, uint64_t bytes) noexcept {
 		if (m_copy_feedback_entries.load(std::memory_order_acquire) != 0) InvalidateCopyFeedback(address, bytes);
+		if (m_known_gpu_write_count.load(std::memory_order_acquire) != 0) InvalidateKnownGpuWrites(address, bytes);
 	}
 	std::vector<uint64_t>                      m_synced_region_epochs;
 	std::vector<std::pair<uint64_t, uint64_t>> m_sync_regions;
@@ -1083,6 +1088,20 @@ private:
 	std::vector<uint8_t>             m_replay_payload;
 	std::vector<PendingReplayedCopy> m_replay_pending;
 	std::vector<vk::BufferCopy>      m_replay_copies;
+	static constexpr uint32_t KnownGpuWriteMaxBytes = 256;
+	static constexpr size_t   KnownGpuWriteCapacity = 64;
+	struct KnownGpuWrite {
+		uint64_t                                 address = 0;
+		uint32_t                                 size    = 0;
+		std::array<uint8_t, KnownGpuWriteMaxBytes> bytes {};
+	};
+	void RecordKnownGpuWrite(uint64_t address, const void* data, uint64_t size);
+	void RecordKnownGpuFill(uint64_t address, uint64_t size, uint32_t value);
+	void InvalidateKnownGpuWrites(uint64_t address, uint64_t size) noexcept;
+	void ClearKnownGpuWrites() noexcept;
+	std::mutex                 m_known_gpu_writes_mutex;
+	std::vector<KnownGpuWrite> m_known_gpu_writes;
+	std::atomic<uint32_t>      m_known_gpu_write_count {0};
 	uint32_t m_device_syncs     = 0;
 	uint32_t m_device_sync_pass = 0;
 	uint32_t m_device_full_pass = 0;
