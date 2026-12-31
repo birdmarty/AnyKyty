@@ -17,6 +17,8 @@ D3D_FACTORS = {1: 0, 2: 1, 3: 2, 4: 3, 5: 4, 6: 5, 7: 6, 8: 7, 9: 8, 10: 9, 11: 
 D3D_OPS = {1: 0, 2: 1, 3: 4, 4: 2, 5: 3}
 DUAL_SOURCE = {16, 17, 18, 19}
 WIDE_EXPORTS = {1, 2, 3, 9}
+UINT_EXPORT = 7
+SINT_EXPORT = 8
 POLYGON_MODES = {2: "Line"}
 DEFAULT_BLEND = dict(alpha_to_coverage=0, independent_blend=0,
                      targets=[dict(enable=0, source=2, destination=1, op=1, source_alpha=2, destination_alpha=1,
@@ -57,7 +59,9 @@ def pixel_static(record):
     if cx[0x1b3] != cx[0x1b4] or active & ~0xffff or count > 32 or count > len(inputs):
         return None
     rsrc2 = sh[0xb]
-    fields = {"ud": user_sgprs(rsrc2), "cur": STAGE_CURSOR["ps"], "gg": ""}
+    fields = {"cur": STAGE_CURSOR["ps"], "gg": ""}
+    if user_sgprs(rsrc2):
+        fields["ud"] = user_sgprs(rsrc2)
     if control & 0x8000:
         fields["wave"] = 32
     if scratch:
@@ -184,6 +188,96 @@ def uint_candidates(modes, slots, targets, enabled):
                    for size in range(len(wide) + 1) for chosen in itertools.combinations(wide, size)})
 
 
+def integer_export_candidates(modes, slots, targets, enabled, integer_only=False):
+    if not enabled and not integer_only:
+        return [(0, 0)]
+    eligible = []
+    for index, mode in enumerate(modes):
+        if index >= len(slots) or targets[slots[index]]["enable"]:
+            continue
+        if (enabled and mode in WIDE_EXPORTS) or (integer_only and mode == UINT_EXPORT):
+            eligible.append((index, "uint"))
+        elif integer_only and mode == SINT_EXPORT:
+            eligible.append((index, "sint"))
+    eligible = eligible[:3]
+    result = set()
+    for size in range(len(eligible) + 1):
+        for chosen in itertools.combinations(eligible, size):
+            uint_mask = sum(1 << index for index, kind in chosen if kind == "uint")
+            sint_mask = sum(1 << index for index, kind in chosen if kind == "sint")
+            result.add((uint_mask, sint_mask))
+    return sorted(result)
+
+
+def derived_vertex_outputs(headers):
+    counts = defaultdict(Counter)
+    for rows in headers.values():
+        for record in rows:
+            if record[0] == VERTEX:
+                for word in record[6]:
+                    counts[word & 255][word >> 8 & 255] += 1
+    if not counts:
+        return None
+    return {
+        sem: [slot for slot, _ in sorted(slot_counts.items(), key=lambda item: (-item[1], item[0]))]
+        for sem, slot_counts in counts.items()
+    }
+
+
+def interpolator_settings(inputs, vertex):
+    if isinstance(vertex, dict) and "outputs" not in vertex:
+        unique_sems = list(dict.fromkeys(word & 255 for word in inputs))
+        sem_choices = []
+        for sem in unique_sems:
+            slots = vertex.get(sem)
+            sem_choices.append([("slot", slot) for slot in slots] if slots else [("identity", sem)])
+
+        def materialize(assignment):
+            result = []
+            for word in inputs:
+                kind, value = assignment[word & 255]
+                if kind == "slot":
+                    result.append(interpolator(word, [(value << 8) | (word & 255)]))
+                elif kind == "identity":
+                    result.append(interpolator(word, None))
+                else:
+                    result.append(interpolator(word, []))
+            return tuple(result)
+
+        def physical_slot(choice):
+            return choice[1] & 0x1f
+
+        total = 1
+        for group in sem_choices:
+            total *= len(group)
+            if total > 16:
+                break
+        if total <= 16:
+            valid = []
+            for combo in itertools.product(*sem_choices):
+                used = {physical_slot(choice) for choice in combo}
+                if len(used) == len(combo):
+                    assignment = dict(zip(unique_sems, combo))
+                    valid.append(materialize(assignment))
+            if valid:
+                return list(dict.fromkeys(valid))
+        used_slots = set()
+        assignment = {}
+        for sem, group in zip(unique_sems, sem_choices):
+            chosen = next((choice for choice in group if physical_slot(choice) not in used_slots), None)
+            if chosen is None:
+                if (sem & 0x1f) not in used_slots:
+                    chosen = ("identity", sem)
+                else:
+                    chosen = ("default", None)
+            assignment[sem] = chosen
+            if chosen[0] != "default":
+                used_slots.add(physical_slot(chosen))
+        return [materialize(assignment)]
+    outputs = vertex["outputs"] if isinstance(vertex, dict) else vertex
+    return [tuple(interpolator(word, outputs) for word in inputs)]
+
+
 class Builder:
     def __init__(self, hash64, candidates):
         self.hash64 = hash64
@@ -209,19 +303,14 @@ class Builder:
             variants.append(dict(fields, idraw=""))
         return [self.module(vertex["stage"], code, variant) for variant in variants]
 
-    def pixel_variants(self, code, pixel, vertex, blend, rectangle_possible, blend_declared=True):
+    def pixel_variants(self, code, pixel, vertex, blend, rectangle_possible, blend_declared=True, integer_exports=False):
         targets = blend_targets(blend)
         slots = export_slots(int(pixel["fields"]["smask"], 16))
-        fields = dict(pixel["fields"])
-        settings = []
-        if pixel["inputs"]:
-            outputs = vertex["outputs"] if vertex is not None else None
-            settings = [interpolator(word, outputs) for word in pixel["inputs"]]
-            fields["in"] = ",".join(f"{value:x}" for value in settings)
-        alias = parameters_alias(settings, int(fields.get("custom", "0"), 16))
+        base_fields = dict(pixel["fields"])
+        settings_list = interpolator_settings(pixel["inputs"], vertex) if pixel["inputs"] else [()]
         a2c = bool(blend["alpha_to_coverage"])
         if pixel["early"] and not (a2c and not pixel["alpha_to_mask_disable"]):
-            fields["early"] = ""
+            base_fields["early"] = ""
         duals = [dual_source(targets[0])]
         exports = sum(mode != 0 for mode in pixel["modes"])
         first, second = pixel["modes"][:2]
@@ -233,24 +322,32 @@ class Builder:
         if rectangle_possible and self.candidates:
             params.append("Rectangle")
         found = []
-        for dual in duals:
-            modes = list(pixel["modes"])
-            shape = dict(fields)
-            if dual:
-                shape["dual"] = ""
-                modes[1] = modes[0]
-            while modes and modes[-1] == 0:
-                modes.pop()
-            if modes:
-                shape["omode"] = ",".join(map(str, modes))
-            uints = [0] if dual else uint_candidates(pixel["modes"], slots, targets, self.candidates)
-            for param, uint in itertools.product(params, uints):
-                variant = dict(shape)
-                if param and alias:
-                    variant["param"] = param
-                if uint:
-                    variant["uint"] = f"{uint:x}"
-                found.append((param, self.module("ps", code, variant)))
+        for settings in settings_list:
+            fields = dict(base_fields)
+            if settings:
+                fields["in"] = ",".join(f"{value:x}" for value in settings)
+            alias = parameters_alias(settings, int(fields.get("custom", "0"), 16))
+            for dual in duals:
+                modes = list(pixel["modes"])
+                shape = dict(fields)
+                if dual:
+                    shape["dual"] = ""
+                    modes[1] = modes[0]
+                while modes and modes[-1] == 0:
+                    modes.pop()
+                if modes:
+                    shape["omode"] = ",".join(map(str, modes))
+                export_masks = [(0, 0)] if dual else integer_export_candidates(
+                    pixel["modes"], slots, targets, self.candidates, integer_only=integer_exports)
+                for param, (uint, sint) in itertools.product(params, export_masks):
+                    variant = dict(shape)
+                    if param and alias:
+                        variant["param"] = param
+                    if uint:
+                        variant["uint"] = f"{uint:x}"
+                    if sint:
+                        variant["sint"] = f"{sint:x}"
+                    found.append((param, self.module("ps", code, variant)))
         return found
 
     def pipeline(self, vertex_ident, vertex, pixel_ident, pixel, raster, blend, rectangle):
@@ -307,12 +404,14 @@ def build(bundles, headers, hash64, candidates, headers_only):
     pixel_of = {code: [p for record in rows if record[0] == PIXEL if (p := pixel_static(record))]
                 for code, rows in headers.items()}
     if headers_only:
+        synthesized_outputs = derived_vertex_outputs(headers)
         for code, vertices in vertex_of.items():
             for vertex in vertices:
                 builder.vertex_variants(code, vertex)
         for code, pixels in pixel_of.items():
             for pixel in pixels:
-                builder.pixel_variants(code, pixel, None, DEFAULT_BLEND, True, False)
+                builder.pixel_variants(code, pixel, synthesized_outputs, DEFAULT_BLEND, True, False,
+                                       integer_exports=True)
         builder.counts["vertex_programs"] = sum(bool(v) for v in vertex_of.values())
         builder.counts["pixel_programs"] = sum(bool(p) for p in pixel_of.values())
         return builder
@@ -398,9 +497,11 @@ def main(argv=None):
     try:
         hash64 = xxhash()
         sources = ([args.asset] if args.asset else []) + args.embedded_image
-        bundles = list(read_bundles(args.asset, hash64)) if args.asset else []
-        for image in args.embedded_image:
-            bundles.extend(read_embedded_bundles(image, hash64))
+        bundles = []
+        if not args.headers_only:
+            bundles = list(read_bundles(args.asset, hash64)) if args.asset else []
+            for image in args.embedded_image:
+                bundles.extend(read_embedded_bundles(image, hash64))
         headers = load_headers(sources, args.store, hash64)
         candidates = not args.exact_only and not (args.stage_libraries and args.headers_only)
         builder = build(bundles, headers, hash64, candidates, args.headers_only)
