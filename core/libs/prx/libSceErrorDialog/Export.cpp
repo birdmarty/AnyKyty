@@ -1,9 +1,11 @@
 #include "prx/libSceErrorDialog/include/Api.hpp"
 #include "prx/libSceErrorDialog/include/ErrorDialogRequest.hpp"
+#include "prx/libSceMsgDialog/include/HostMessageBox.hpp"
 #include "prx/libSceIme/include/ModalDialog.hpp"
 #include <cerrno>
 #include <cstdint>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 
@@ -16,6 +18,11 @@ constexpr int kStatusNone = 0;
 constexpr int kStatusInitialized = 1;
 constexpr int kStatusRunning = 2;
 constexpr int kStatusFinished = 3;
+#ifdef __APPLE__
+constexpr bool kAppleBuild = true;
+#else
+constexpr bool kAppleBuild = false;
+#endif
 
 constexpr int kErrOk = 0;
 constexpr int kErrNotInitialized = static_cast<int>(0x80ED0001u);
@@ -29,6 +36,8 @@ constexpr std::size_t kParamSize = 16;
 std::mutex g_lock;
 int g_status = kStatusNone;
 bool g_presented = false;
+bool g_hostBox = false;
+std::uint64_t g_generation = 0;
 
 void Refresh() {
     if (g_status != kStatusRunning || !g_presented) return;
@@ -47,7 +56,7 @@ int APS5_VABI sceErrorDialogInitialize(void) {
 }
 
 int APS5_VABI sceErrorDialogOpen(const void* param) {
- std::lock_guard g(g_lock);
+ std::unique_lock g(g_lock);
  if (g_status != kStatusInitialized && g_status != kStatusFinished) return kErrInvalidState;
  if (param == nullptr) return kErrParam;
  std::uint8_t buffer[kParamSize];
@@ -64,6 +73,24 @@ int APS5_VABI sceErrorDialogOpen(const void* param) {
  std::memcpy(&userId, buffer + 8, sizeof(userId));
  ModalDialogRequest request = ErrorDialog::BuildRequest(errorCode);
  request.owner = ModalDialogOwnerErrorDialog;
+ const std::uint64_t session = ++g_generation;
+ if (MsgDialog::HostMessageBoxEnabled(std::getenv("ANYPS5_ERROR_DIALOG_HOST"), kAppleBuild)) {
+  g_presented = false;
+  g_hostBox = true;
+  g_status = kStatusRunning;
+  g.unlock();
+  const auto answer = MsgDialog::ShowHostMessageBox(MsgDialog::HostMessageLabel(request.message), request);
+  g.lock();
+  if (g_status != kStatusRunning || g_generation != session) return kErrOk;
+  g_hostBox = false;
+  if (answer) {
+   g_status = kStatusFinished;
+   APS5_HIT("ERRORDIALOG", "open: error_code=0x%08X user_id=%d -> host box", errorCode, userId);
+   return kErrOk;
+  }
+  APS5_HIT("ERRORDIALOG", "open: host box unavailable, using the in-game dialog");
+ }
+ g_hostBox = false;
  g_presented = ModalDialogOpen_nid_postfix(request);
  APS5_HIT("ERRORDIALOG", "open: error_code=0x%08X user_id=%d -> %s", errorCode, userId, g_presented ? "shown" : "auto answer");
  g_status = kStatusRunning;
@@ -73,7 +100,7 @@ int APS5_VABI sceErrorDialogOpen(const void* param) {
 int APS5_VABI sceErrorDialogUpdateStatus(void) {
  std::lock_guard g(g_lock);
  Refresh();
- if (g_status == kStatusRunning && !g_presented) g_status = kStatusFinished;
+ if (g_status == kStatusRunning && !g_presented && !g_hostBox) g_status = kStatusFinished;
  return g_status;
 }
 
@@ -87,6 +114,8 @@ int APS5_VABI sceErrorDialogClose(void) {
  std::lock_guard g(g_lock);
  if (g_status != kStatusRunning) return kErrInvalidState;
  if (g_presented) ModalDialogClose_nid_postfix(ModalDialogOwnerErrorDialog);
+ ++g_generation;
+ g_hostBox = false;
  g_status = kStatusFinished;
  return kErrOk;
 }
@@ -94,8 +123,10 @@ int APS5_VABI sceErrorDialogClose(void) {
 int APS5_VABI sceErrorDialogTerminate(void) {
  std::lock_guard g(g_lock);
  if (g_status == kStatusNone) return kErrNotInitialized;
+ ++g_generation;
  g_status = kStatusNone;
  g_presented = false;
+ g_hostBox = false;
  ModalDialogReset_nid_postfix(ModalDialogOwnerErrorDialog);
  return kErrOk;
 }
