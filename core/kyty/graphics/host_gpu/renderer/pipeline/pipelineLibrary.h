@@ -162,6 +162,9 @@ public:
 	                               uint64_t* binary_hash = nullptr);
 	void NoteStageOnDiskSkip(bool fragment);
 	size_t             ReleaseUnused(std::chrono::steady_clock::duration unused, bool include_linked = false);
+	[[nodiscard]] uint64_t ReleasedCount() const {
+		return m_released.load(std::memory_order_relaxed);
+	}
 	[[nodiscard]] bool HasPendingOptimized(const GraphicsPipelineKey& key);
 	void QueueOptimized(const PipelineCache::Pipeline& linked, const GraphicsPipelineKey& key,
 	                    const Stages& stages);
@@ -199,7 +202,8 @@ private:
 	bool                     Build(const std::shared_ptr<Library>& library, BuildMode mode = BuildMode::Compile);
 	bool                     ReadyFromCache(const std::shared_ptr<Library>& library, bool claim_background = true);
 	bool                     BuildRecorded(const std::shared_ptr<Library>& library, const std::string& key, bool compile,
-	                                       bool* built = nullptr);
+	                                       bool* built = nullptr, bool release_now = true);
+	void                     ReleaseRecorded(const std::shared_ptr<Library>& library, const std::string& key);
 	struct PartLayouts {
 		vk::PipelineLayout pre_rasterization = nullptr;
 		vk::PipelineLayout fragment          = nullptr;

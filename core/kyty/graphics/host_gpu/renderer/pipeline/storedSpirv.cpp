@@ -12,6 +12,14 @@
 #if defined(__linux__)
 #include <fcntl.h>
 #include <unistd.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 #include <algorithm>
@@ -342,6 +350,87 @@ bool SpirvSpill::Read(uint64_t offset, std::span<uint8_t> bytes) const {
 	}
 	const auto reserved = (bytes.size() + SpillAlignment - 1) / SpillAlignment * SpillAlignment;
 	static_cast<void>(posix_fadvise(m_fd, static_cast<off_t>(offset), static_cast<off_t>(reserved), POSIX_FADV_DONTNEED));
+	return true;
+}
+#elif defined(_WIN32)
+std::shared_ptr<SpirvSpill> SpirvSpill::Open(const std::filesystem::path& directory) {
+	if (directory.empty()) return nullptr;
+	static std::atomic<uint64_t> sequence {0};
+	const auto                   pid = static_cast<uint64_t>(GetCurrentProcessId());
+	std::error_code              ec;
+	if (!std::filesystem::is_directory(directory, ec)) {
+		return nullptr;
+	}
+	for (uint32_t attempt = 0; attempt < 16u; ++attempt) {
+		const auto id   = sequence.fetch_add(1u, std::memory_order_relaxed);
+		const auto tick = static_cast<uint64_t>(GetTickCount64());
+		const auto path = directory / fmt::format("kyty-spirv-spill-{}-{}-{}.tmp", pid, tick, id);
+		const HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+		                                  FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+		if (handle != INVALID_HANDLE_VALUE) {
+			return std::make_shared<SpirvSpill>(static_cast<void*>(handle));
+		}
+		if (GetLastError() != ERROR_FILE_EXISTS) {
+			return nullptr;
+		}
+	}
+	return nullptr;
+}
+
+SpirvSpill::~SpirvSpill() {
+	if (m_handle != nullptr && m_handle != INVALID_HANDLE_VALUE) {
+		CloseHandle(static_cast<HANDLE>(m_handle));
+		m_handle = nullptr;
+	}
+}
+
+std::shared_ptr<StoredSpirv> SpirvSpill::Keep(std::span<const uint32_t> spirv, bool split) {
+	if (spirv.empty() || m_handle == nullptr || m_handle == INVALID_HANDLE_VALUE) return nullptr;
+	std::vector<uint8_t> frame(ZSTD_compressBound(spirv.size_bytes()));
+	thread_local std::unique_ptr<ZSTD_CCtx, ZstdCCtxDeleter> cctx(ZSTD_createCCtx());
+	const auto size =
+	    cctx != nullptr
+	        ? ZSTD_compressCCtx(cctx.get(), frame.data(), frame.size(), spirv.data(), spirv.size_bytes(), 1)
+	        : ZSTD_compress(frame.data(), frame.size(), spirv.data(), spirv.size_bytes(), 1);
+	if (ZSTD_isError(size) || size > UINT32_MAX) return nullptr;
+	const auto reserved = (size + SpillAlignment - 1) / SpillAlignment * SpillAlignment;
+	const auto offset   = m_end.fetch_add(reserved, std::memory_order_relaxed);
+	{
+		std::scoped_lock lock(m_io_mutex);
+		const auto       handle = static_cast<HANDLE>(m_handle);
+		for (size_t done = 0; done < size;) {
+			const uint64_t pos   = offset + done;
+			const DWORD    chunk = static_cast<DWORD>(std::min<size_t>(size - done, 0x40000000u));
+			OVERLAPPED     ov {};
+			ov.Offset     = static_cast<DWORD>(pos & 0xffffffffu);
+			ov.OffsetHigh = static_cast<DWORD>(pos >> 32u);
+			DWORD written = 0;
+			if (!WriteFile(handle, frame.data() + done, chunk, &written, &ov) || written == 0) {
+				return nullptr;
+			}
+			done += static_cast<size_t>(written);
+		}
+	}
+	return std::make_shared<StoredSpirv>(shared_from_this(), offset, static_cast<uint32_t>(size),
+	                                     XXH3_64bits(frame.data(), size), &DecodeSpilled, split);
+}
+
+bool SpirvSpill::Read(uint64_t offset, std::span<uint8_t> bytes) const {
+	if (m_handle == nullptr || m_handle == INVALID_HANDLE_VALUE) return false;
+	std::scoped_lock lock(m_io_mutex);
+	const auto       handle = static_cast<HANDLE>(m_handle);
+	for (size_t done = 0; done < bytes.size();) {
+		const uint64_t pos   = offset + done;
+		const DWORD    chunk = static_cast<DWORD>(std::min<size_t>(bytes.size() - done, 0x40000000u));
+		OVERLAPPED     ov {};
+		ov.Offset     = static_cast<DWORD>(pos & 0xffffffffu);
+		ov.OffsetHigh = static_cast<DWORD>(pos >> 32u);
+		DWORD read    = 0;
+		if (!ReadFile(handle, bytes.data() + done, chunk, &read, &ov) || read == 0) {
+			return false;
+		}
+		done += static_cast<size_t>(read);
+	}
 	return true;
 }
 #else

@@ -116,6 +116,25 @@ struct PipelineCacheTestAccess {
 	                         const std::array<const ShaderModule*, 4>& stages) {
 		return cache.CreateGraphicsPipelineNow(pipeline, key, stages, PipelineCache::GraphicsProbe::Whole);
 	}
+	static bool PrepareStageLibrary(PipelineCache& cache, const GraphicsPipelineKey& key,
+	                                const PipelineLibraries::Stages& stages, bool native,
+	                                uint64_t* binary_hash, bool* built, bool compile = true) {
+		return cache.m_libraries != nullptr &&
+		       cache.m_libraries->PrepareStage(key, stages, native, compile, binary_hash, built);
+	}
+	static bool PrepareRecordedPipeline(PipelineCache& cache, const GraphicsPipelineKey& key,
+	                                    const PipelineLibraries::Stages& stages, bool compile) {
+		return cache.m_libraries != nullptr && cache.m_libraries->PrepareRecorded(key, stages, compile);
+	}
+	static size_t ReleaseUnusedLibraries(PipelineCache& cache) {
+		return cache.m_libraries != nullptr
+		           ? cache.m_libraries->ReleaseUnused(std::chrono::steady_clock::duration::zero(), false)
+		           : 0;
+	}
+	static uint64_t ReleasedLibraries(const PipelineCache& cache) {
+		return cache.m_libraries != nullptr ? cache.m_libraries->ReleasedCount() : 0;
+	}
+	static bool PipelineLibrariesEnabled(const PipelineCache& cache) { return cache.m_libraries != nullptr; }
 	static bool WarmGraphicsShaderLibraries(PipelineCache& cache, const GraphicsPipelineKey& key,
 	                                        const PipelineLibraries::Stages& stages) {
 		return cache.m_libraries->PrepareRecorded(key, stages, true) && cache.m_libraries->Linkable(key, stages);
@@ -1901,12 +1920,29 @@ void PrecookReleasesSavedPipelines(GraphicContext& graphics) {
 }
 
 void SpilledModulesComeBack(GraphicContext& graphics) {
-	const auto spill = SpirvSpill::Open(std::filesystem::temp_directory_path());
-#if defined(__linux__)
+	Check(SpirvSpill::Open({}) == nullptr, "SpirvSpill::Open accepted an empty directory");
+	static std::atomic<uint64_t> dir_seq {0};
+	const auto tick = static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count());
+	const auto seq  = static_cast<unsigned long long>(dir_seq.fetch_add(1u, std::memory_order_relaxed));
+	const auto dir  = std::filesystem::temp_directory_path() /
+	                 ("kyty-spill-test-" + std::to_string(tick) + "-" + std::to_string(seq));
+	struct DirGuard {
+		std::filesystem::path path;
+		~DirGuard() {
+			std::error_code ec;
+			std::filesystem::remove_all(path, ec);
+		}
+	} guard {dir};
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir, ec);
+	Require(!ec, "could not create temporary spill test directory");
+	std::shared_ptr<SpirvSpill> spill = SpirvSpill::Open(dir);
+#if defined(__linux__) || defined(_WIN32)
 	Require(spill != nullptr, "the precook could not open its spill file");
 #else
 	if (spill == nullptr) {
-		std::printf("%s: skipped the spill file, it needs O_TMPFILE\n", Name);
+		std::printf("%s: skipped the spill file on this platform\n", Name);
 		return;
 	}
 #endif
@@ -1932,8 +1968,114 @@ void SpilledModulesComeBack(GraphicContext& graphics) {
 		graphics.device.destroyDescriptorSetLayout(pipeline.fragment_set_layout, nullptr);
 		seen.clear();
 	}
+	const auto                  code_a = SizedComputeShader(901);
+	const auto                  code_b = SizedComputeShader(902);
+	std::shared_ptr<StoredSpirv> stored_a;
+	std::shared_ptr<StoredSpirv> stored_b;
+	std::atomic<bool>           ok {true};
+	auto                        writer = [&](const std::vector<uint32_t>& src, std::shared_ptr<StoredSpirv>& out) {
+		out = spill->Keep(src, false);
+		if (out == nullptr) {
+			ok.store(false);
+			return;
+		}
+		for (int i = 0; i < 4; ++i) {
+			const auto mod = out->Acquire(graphics.device);
+			if (!mod) {
+				ok.store(false);
+				return;
+			}
+			out->Release(graphics.device);
+		}
+	};
+	std::jthread t1([&] { writer(code_a, stored_a); });
+	std::jthread t2([&] { writer(code_b, stored_b); });
+	t1.join();
+	t2.join();
+	Require(ok.load() && stored_a != nullptr && stored_b != nullptr, "concurrent spill keep/acquire/release failed");
+	for (const auto& [stored, expected, id]: {std::tuple {stored_a, &code_a, 0xa620002u},
+	                                          std::tuple {stored_b, &code_b, 0xa620003u}}) {
+		ShaderModule check_mod;
+		check_mod.info.stage  = ShaderType::Compute;
+		check_mod.spirv_words = static_cast<uint32_t>(expected->size());
+		check_mod.id          = id;
+		check_mod.stored      = stored;
+		PipelineCache::Pipeline pipeline;
+		std::vector<uint32_t>   decoded;
+		t_module_code     = &decoded;
+		const auto result = CreateComputePipeline(graphics, pipeline, check_mod, nullptr, ComputePipelineCacheMode::Full);
+		t_module_code     = nullptr;
+		Check(result == vk::Result::eSuccess && pipeline.pipeline, "concurrently spilled module did not compile");
+		Check(decoded == *expected, "concurrently spilled module came back with corrupted SPIR-V");
+		MemoryTelemetry::Destroy(graphics.device, pipeline.pipeline);
+		graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
+		graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+		graphics.device.destroyDescriptorSetLayout(pipeline.fragment_set_layout, nullptr);
+	}
+	const auto bytes = spill->Bytes();
+	module.stored.reset();
+	stored_a.reset();
+	stored_b.reset();
+	spill.reset();
+	size_t leftovers = 0;
+	for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+		++leftovers;
+	}
+	Check(!ec && leftovers == 0, "spill file remained on disk after close");
 	std::printf("%s: a spilled shader module (%zu words, %llu bytes in the spill) built two pipelines and left the driver\n",
-	            Name, code.size(), static_cast<unsigned long long>(spill->Bytes()));
+	            Name, code.size(), static_cast<unsigned long long>(bytes));
+}
+
+void ReleaseSavedDropsStageLibrariesImmediately(GraphicContext& graphics) {
+	if (!graphics.pipeline_library_enabled) {
+		std::printf("%s: skipped release-saved stage library check, no pipeline libraries\n", Name);
+		return;
+	}
+	const GraphicsModules draw(graphics);
+	NoImageHeap           heap;
+	PipelineCache         cache(graphics, &heap, {}, true, 1, 1, PipelineRetention::ReleaseSaved);
+	if (!Access::PipelineLibrariesEnabled(cache)) {
+		std::printf("%s: skipped release-saved stage library check, pipeline libraries disabled\n", Name);
+		return;
+	}
+	std::array<const ShaderModule*, 4> frag_only {nullptr, nullptr, nullptr, draw.stages[3]};
+	GraphicsPipelineKey                key = draw.key;
+	key.stage_ids                          = {};
+	key.stage_ids[3]                       = draw.stages[3]->id;
+	key.static_params.patch_control_points = 0;
+	uint64_t       bin_hash  = 0;
+	bool           built     = false;
+	const uint64_t before    = Access::ReleasedLibraries(cache);
+	const bool     ok        = Access::PrepareStageLibrary(cache, key, frag_only, false, &bin_hash, &built);
+	const uint64_t after     = Access::ReleasedLibraries(cache);
+	Check(ok && built, "release-saved stage library did not build");
+	Check(after > before, "release-saved did not release the recorded stage library during BuildRecorded");
+	const size_t lingering = Access::ReleaseUnusedLibraries(cache);
+	Check(lingering == 0, "release-saved kept a recorded stage library after build");
+	bool           probe_built = true;
+	const uint64_t probe_before = Access::ReleasedLibraries(cache);
+	const bool     probe_ok = Access::PrepareStageLibrary(cache, key, frag_only, false, nullptr, &probe_built, false);
+	const uint64_t probe_after = Access::ReleasedLibraries(cache);
+	Check(probe_ok || !probe_built, "release-saved cache-only stage probe reported built on failure");
+	Check(probe_after >= probe_before, "release-saved released counter moved backwards on stage probe");
+	Check(Access::ReleaseUnusedLibraries(cache) == 0, "release-saved kept a stage library after cache-only probe");
+	const uint64_t rec_before = Access::ReleasedLibraries(cache);
+	const bool     rec_ok     = Access::PrepareRecordedPipeline(cache, draw.key, draw.stages, true);
+	const uint64_t rec_after  = Access::ReleasedLibraries(cache);
+	Check(rec_ok, "release-saved PrepareRecorded(compile=true) failed");
+	Check(rec_after > rec_before, "release-saved PrepareRecorded(compile=true) did not release built libraries");
+	Check(Access::ReleaseUnusedLibraries(cache) == 0,
+	      "release-saved kept recorded libraries after PrepareRecorded(compile=true)");
+	const uint64_t rec_probe_before = Access::ReleasedLibraries(cache);
+	(void)Access::PrepareRecordedPipeline(cache, draw.key, draw.stages, false);
+	const uint64_t rec_probe_after  = Access::ReleasedLibraries(cache);
+	Check(rec_probe_after >= rec_probe_before,
+	      "release-saved released counter moved backwards on PrepareRecorded(compile=false)");
+	Check(Access::ReleaseUnusedLibraries(cache) == 0,
+	      "release-saved kept recorded libraries after PrepareRecorded(compile=false)");
+	std::printf("%s: release-saved stage library built=%d released=%llu lingering=%zu hash=%016llx\n",
+	            Name, built ? 1 : 0, static_cast<unsigned long long>(after - before), lingering,
+	            static_cast<unsigned long long>(bin_hash));
 }
 
 void FirstUseSkipsTheQueue(GraphicContext& graphics) {
@@ -3136,6 +3278,7 @@ int Run(GraphicContext& graphics) {
 	StartupLoadsPassTheCompiles(graphics);
 	FirstUseSkipsTheQueue(graphics);
 	PrecookReleasesSavedPipelines(graphics);
+	ReleaseSavedDropsStageLibrariesImmediately(graphics);
 	SpilledModulesComeBack(graphics);
 	RebuildGraphicsApplicationCache(graphics);
 	{

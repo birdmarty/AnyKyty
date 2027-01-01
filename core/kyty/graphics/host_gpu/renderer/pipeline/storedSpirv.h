@@ -43,7 +43,11 @@ class StoredSpirv;
 class SpirvSpill: public std::enable_shared_from_this<SpirvSpill> {
 public:
 	[[nodiscard]] static std::shared_ptr<SpirvSpill> Open(const std::filesystem::path& directory);
+#if defined(_WIN32)
+	explicit SpirvSpill(void* handle): m_handle(handle) {}
+#else
 	explicit SpirvSpill(int fd): m_fd(fd) {}
+#endif
 	~SpirvSpill();
 	SpirvSpill(const SpirvSpill&)            = delete;
 	SpirvSpill& operator=(const SpirvSpill&) = delete;
@@ -53,7 +57,12 @@ public:
 	[[nodiscard]] uint64_t Bytes() const { return m_end.load(std::memory_order_relaxed); }
 
 private:
+#if defined(_WIN32)
+	void*                 m_handle = nullptr;
+	mutable std::mutex    m_io_mutex;
+#else
 	int                   m_fd = -1;
+#endif
 	std::atomic<uint64_t> m_end {0};
 };
 
