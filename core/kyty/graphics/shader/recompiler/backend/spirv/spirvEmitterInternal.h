@@ -373,6 +373,13 @@ struct EmitterState {
 		uint32_t step = 0;
 		uint32_t base_mask = 0;
 		uint32_t store_width = 0;
+		uint32_t dwords = 0;
+		uint32_t store_eff_bytes = 0;
+		uint32_t store_eff_base_mask = 0;
+		uint32_t store_eff_count = 0;
+		uint32_t store_bound_ge = 0;
+		uint32_t store_bound_lim = 0;
+		uint32_t check_struct = 0;
 		uint32_t is_uint = 0;
 		uint32_t is_sint = 0;
 		uint32_t integer = 0;
@@ -389,8 +396,6 @@ struct EmitterState {
 		std::array<uint32_t, 4> is_norm {};
 		std::array<uint32_t, 4> is_fp16 {};
 		std::array<uint32_t, 4> clamp_neg1 {};
-		uint32_t dwords = 0;
-		uint32_t check_struct = 0;
 		uint32_t bound_ge_fmt = 0;
 		uint32_t bound_lim_fmt = 0;
 		uint32_t bound_ge_4 = 0;
@@ -419,6 +424,7 @@ struct EmitterState {
 		std::array<uint32_t, 4> store_kind {};
 		std::array<uint32_t, 4> store_size {};
 		std::array<uint32_t, 4> store_offset {};
+		std::array<std::array<uint32_t, 4>, 2> store_encode {};
 	};
 	struct RuntimeFormatMeta {
 		uint32_t word          = 0;
@@ -466,6 +472,8 @@ struct EmitterState {
 	uint32_t                                         live_buffer_component_function = 0;
 	uint32_t                                         live_buffer_vec4_function      = 0;
 	std::array<uint32_t, 2>                          formatted_store_encode_functions {};
+	std::array<uint32_t, 2>                          formatted_store_encode_tables {};
+	uint32_t                                         formatted_store_encode_count = 0;
 	uint32_t                                         formatted_store_fields = 0;
 	struct LiveFormatHelperKey {
 		uint32_t resource        = 0;

@@ -1907,6 +1907,29 @@ void CheckLiveFormattedOutliningControlAndSetup() {
 		      "live formatted control (4 calls): load_live_formatted emits 0 OpUMod");
 		Check(CountOpInFunction(insts, store_fn, spv::OpUMod) == 0u,
 		      "live formatted control (4 calls): store_live_formatted emits 0 OpUMod");
+		size_t subword_uconverts = 0u;
+		{
+			std::unordered_map<uint32_t, uint32_t> int_widths;
+			for (const auto& inst: insts) {
+				if (inst.op == spv::OpTypeInt && inst.words.size() >= 3u) {
+					int_widths[inst.words[1]] = inst.words[2];
+				}
+			}
+			bool inside = false;
+			for (const auto& inst: insts) {
+				if (inst.op == spv::OpFunction && inst.words.size() >= 3u && inst.words[2] == store_fn) {
+					inside = true;
+				}
+				if (!inside) continue;
+				if (inst.op == spv::OpUConvert && inst.words.size() >= 3u) {
+					const auto it = int_widths.find(inst.words[1]);
+					if (it != int_widths.end() && it->second <= 16u) ++subword_uconverts;
+				}
+				if (inst.op == spv::OpFunctionEnd) break;
+			}
+		}
+		Check(subword_uconverts <= 2u,
+		      "live formatted control (4 calls): store_live_formatted emits at most 2 subword OpUConvert");
 		Check(CountSetupLoadsInFunction(insts, load_fn) == 0u,
 		      "live formatted control (4 calls): load_live_formatted hoists setup loads");
 		Check(CountSetupLoadsInFunction(insts, store_fn) == 0u,
@@ -1916,6 +1939,21 @@ void CheckLiveFormattedOutliningControlAndSetup() {
 		      "live formatted control (4 calls): read-only load_live_formatted is branchless");
 		Check(FunctionBranchesBeforeLoad(insts, store_fn),
 		      "live formatted control (4 calls): store_live_formatted guards setup behind active");
+		Check(CountOpInFunction(insts, encode_fn, spv::OpLabel) == 1u,
+		      "live formatted control (4 calls): encode_formatted_buffer_d32 is branchless (1 block)");
+		Check(CountOpInFunction(insts, encode_fn, spv::OpSwitch) == 0u,
+		      "live formatted control (4 calls): encode_formatted_buffer_d32 has 0 OpSwitch");
+		Check(CountOpInFunction(insts, encode_fn, spv::OpBranchConditional) == 0u,
+		      "live formatted control (4 calls): encode_formatted_buffer_d32 has 0 OpBranchConditional");
+		Check(CountOpInFunction(insts, store_fn, spv::OpLoopMerge) == 0u,
+		      "live formatted control (4 calls): store_live_formatted has 0 OpLoopMerge");
+		Check(CountOpInFunction(insts, store_fn, spv::OpSwitch) == 0u,
+		      "live formatted control (4 calls): store_live_formatted has 0 OpSwitch");
+		Check(CountOpInFunction(insts, store_fn, spv::OpStore) <= 10u,
+		      "live formatted control (4 calls): store_live_formatted emits <=10 OpStore");
+		Check(CountOpInFunction(insts, store_fn, spv::OpAtomicAnd) +
+		              CountOpInFunction(insts, store_fn, spv::OpAtomicOr) == 0u,
+		      "live formatted control (4 calls): store_live_formatted emits 0 subword atomics");
 	}
 	{
 		const std::vector<uint32_t> code {
