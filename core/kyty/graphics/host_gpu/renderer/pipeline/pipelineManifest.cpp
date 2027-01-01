@@ -7604,6 +7604,7 @@ void PipelineCache::CreateManifestStageLibrary(const AsyncPipelineJob& job, cons
 	bool           deferred  = false;
 	bool           built     = false;
 	const bool     ran       = RunDroppable(state.dropped, false, hash, 0, fmt::format("library of stage {:016x}", hash), [&] {
+		if (m_libraries->MeshLinkBlocked(job.stages)) return;
 		const std::array<const ShaderModule*, 1> used {stage};
 		const bool startup = stage != nullptr ? StartupStages(used) : m_use_order == nullptr;
 		if (!resumed && !m_graphics.precache_rebuild_vulkan && !startup) {
@@ -7615,6 +7616,7 @@ void PipelineCache::CreateManifestStageLibrary(const AsyncPipelineJob& job, cons
 			}
 			uint64_t   bin_hash = 0;
 			const bool on_disk  = m_libraries->StageOnDisk(job.key, job.stages, job.native, &bin_hash);
+			if (!on_disk && m_libraries->MeshLinkBlocked(job.stages)) return;
 			if (warm.decision == WarmDecision::Verify &&
 			    !state.warm_manifest.RecordVerification(WarmEntryKind::StageLibrary, stage_key, bin_hash, 0, on_disk)) {
 				ManifestLog("Pipeline warm manifest: trial mismatch for stage library {:016x}; disabling warm skip",
@@ -7740,7 +7742,10 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 		if (!resumed) {
 			if (!m_graphics.precache_rebuild_vulkan &&
 			    (m_retention == PipelineRetention::ReleaseSaved || !StartupStages(stages))) {
-				const auto warm = state.warm_manifest.CheckGraphics(key_hash);
+				const bool mesh_link_blocked = m_libraries != nullptr && m_libraries->MeshLinkBlocked(stages);
+				const auto warm = mesh_link_blocked
+				                      ? state.warm_manifest.Check(WarmEntryKind::GraphicsWhole, key_hash)
+				                      : state.warm_manifest.CheckGraphics(key_hash);
 				if (warm.decision == WarmDecision::Skip) {
 					on_disk = true;
 					return;
@@ -7757,11 +7762,14 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 				uint64_t frag_hash     = 0;
 				bool     whole_on_disk = false;
 				bool     libs_on_disk  = false;
-				if (warm.decision == WarmDecision::Verify && warm.kind == WarmEntryKind::GraphicsLibPair) {
+				if (warm.decision == WarmDecision::Verify && warm.kind == WarmEntryKind::GraphicsLibPair &&
+				    !mesh_link_blocked) {
 					libs_on_disk =
 					    m_libraries != nullptr &&
 					    m_libraries->LibrariesOnDisk(key, stages, probe.native_bindings, &pre_hash, &frag_hash);
-					if (!state.warm_manifest.RecordVerification(WarmEntryKind::GraphicsLibPair, key_hash, pre_hash,
+					if (libs_on_disk && m_libraries->MeshLinkBlocked(stages)) libs_on_disk = false;
+					if ((libs_on_disk || m_libraries == nullptr || !m_libraries->MeshLinkBlocked(stages)) &&
+					    !state.warm_manifest.RecordVerification(WarmEntryKind::GraphicsLibPair, key_hash, pre_hash,
 					                                            frag_hash, libs_on_disk)) {
 						ManifestLog("Pipeline warm manifest: trial mismatch for graphics lib pair {:016x}; "
 						            "disabling warm skip",
@@ -7783,9 +7791,10 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 						            "disabling warm skip",
 						            key_hash);
 					}
-					if (!whole_on_disk && m_libraries != nullptr) {
+					if (!whole_on_disk && m_libraries != nullptr && !mesh_link_blocked) {
 						libs_on_disk =
 						    m_libraries->LibrariesOnDisk(key, stages, probe.native_bindings, &pre_hash, &frag_hash);
+						if (libs_on_disk && m_libraries->MeshLinkBlocked(stages)) libs_on_disk = false;
 					}
 				}
 				DestroyPreparedPipeline(probe);

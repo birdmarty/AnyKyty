@@ -2904,7 +2904,7 @@ bool GraphicsPipelineLibraryOnDisk(GraphicContext& graphics, vk::PipelineLayout 
 
 vk::Pipeline LinkGraphicsPipeline(GraphicContext& graphics, vk::PipelineLayout layout,
                                   const GraphicsPipelineKey& key, std::span<const vk::Pipeline> libraries,
-                                  vk::PipelineCreateFlags flags) {
+                                  vk::PipelineCreateFlags flags, vk::Result* out_result) {
 	vk::PipelineLibraryCreateInfoKHR linked {};
 	linked.libraryCount = static_cast<uint32_t>(libraries.size());
 	linked.pLibraries   = libraries.data();
@@ -2918,6 +2918,9 @@ vk::Pipeline LinkGraphicsPipeline(GraphicContext& graphics, vk::PipelineLayout l
 	};
 	const auto result = CreateAuditedPipeline(graphics, "graphics_link", PipelineCache::GraphicsPipelineKeyHash {}(key),
 	                                         flags, handle, link);
+	if (out_result != nullptr) {
+		*out_result = result;
+	}
 	if (result != vk::Result::eSuccess) {
 		MemoryTelemetry::Destroy(graphics.device, handle);
 		return {};

@@ -68,7 +68,7 @@ BuiltGraphicsPipelineLibrary CreateGraphicsPipelineLibrary(
                                                  PipelineLibraryPart                        part);
 vk::Pipeline LinkGraphicsPipeline(GraphicContext& graphics, vk::PipelineLayout layout,
                                   const GraphicsPipelineKey& key, std::span<const vk::Pipeline> libraries,
-                                  vk::PipelineCreateFlags flags = {});
+                                  vk::PipelineCreateFlags flags = {}, vk::Result* out_result = nullptr);
 
 void PlaceBackgroundCompileThread(bool low_priority);
 
@@ -158,6 +158,7 @@ public:
 	[[nodiscard]] bool PrepareRecorded(const GraphicsPipelineKey& key, const Stages& stages, bool compile);
 	[[nodiscard]] bool PrepareStage(const GraphicsPipelineKey& key, const Stages& stages, bool native, bool compile,
 	                                uint64_t* binary_hash = nullptr, bool* built = nullptr);
+	[[nodiscard]] bool MeshLinkBlocked(const Stages& stages) const;
 	[[nodiscard]] bool StageOnDisk(const GraphicsPipelineKey& key, const Stages& stages, bool native,
 	                               uint64_t* binary_hash = nullptr);
 	void NoteStageOnDiskSkip(bool fragment);
@@ -273,6 +274,7 @@ private:
 	std::atomic<uint64_t>                m_released {0};
 	std::array<std::atomic<uint64_t>, 2> m_stage_requested {};
 	std::array<std::atomic<uint64_t>, 2> m_stage_on_disk {};
+	std::atomic<bool>                    m_mesh_link_unsupported {false};
 	size_t                               m_recorded_kept = 0;
 };
 

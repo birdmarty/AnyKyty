@@ -495,6 +495,10 @@ void PipelineLibraries::Worker() {
 			}
 			library = std::move(m_queue.front());
 			m_queue.pop_front();
+			if (library->part == PipelineLibraryPart::PreRasterization && MeshLinkBlocked(library->stages)) {
+				library->background = false;
+				continue;
+			}
 			if (!Claim(library)) {
 				continue;
 			}
@@ -504,11 +508,17 @@ void PipelineLibraries::Worker() {
 	}
 }
 
+bool PipelineLibraries::MeshLinkBlocked(const Stages& stages) const {
+	return stages[0] != nullptr && stages[0]->info.stage == ShaderType::Mesh &&
+	       m_mesh_link_unsupported.load(std::memory_order_relaxed);
+}
+
 bool PipelineLibraries::Link(PipelineCache::Pipeline& pipeline, const GraphicsPipelineKey& key, const Stages& stages,
                              LinkMode mode) {
-	if (!Eligible(stages) || pipeline.pipeline_layout == nullptr) {
+	if (!Eligible(stages) || MeshLinkBlocked(stages) || pipeline.pipeline_layout == nullptr) {
 		return false;
 	}
+	const bool mesh = stages[0]->info.stage == ShaderType::Mesh;
 	const bool cache_only = mode == LinkMode::CacheOnly;
 	if (cache_only && !Restorable()) return false;
 	const bool native  = pipeline.native_bindings;
@@ -524,7 +534,6 @@ bool PipelineLibraries::Link(PipelineCache::Pipeline& pipeline, const GraphicsPi
 		return Request(part, LibraryPartKey(part, key, stages, layouts.Of(part)), key, stages, native, layouts.Of(part), true,
 		               cache_only ? Origin::CacheOnly : Origin::Link);
 	};
-	const bool mesh              = stages[0]->info.stage == ShaderType::Mesh;
 	const auto pre_rasterization = request(PipelineLibraryPart::PreRasterization);
 	const auto fragment_shader   = request(PipelineLibraryPart::FragmentShader);
 	const auto vertex_input      = mesh ? nullptr : request(PipelineLibraryPart::VertexInput);
@@ -578,8 +587,16 @@ bool PipelineLibraries::Link(PipelineCache::Pipeline& pipeline, const GraphicsPi
 	    (cache_only || m_graphics.pipeline_cache_lookup_enabled)
 	        ? vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired
 	        : vk::PipelineCreateFlags {};
-	pipeline.pipeline  = LinkGraphicsPipeline(m_graphics, pipeline.pipeline_layout, key, linked, flags);
+	vk::Result link_result = vk::Result::eSuccess;
+	pipeline.pipeline = LinkGraphicsPipeline(m_graphics, pipeline.pipeline_layout, key, linked, flags, &link_result);
 	m_link_ns.fetch_add(Elapsed(started), std::memory_order_relaxed);
+	if (!pipeline.pipeline && mesh && !cache_only &&
+	    static_cast<bool>(flags & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired) &&
+	    link_result == vk::Result::ePipelineCompileRequired) {
+		if (!m_mesh_link_unsupported.exchange(true, std::memory_order_relaxed)) {
+			Log::WriteToConsoleAndLog("[kyty-gpl] mesh fast-link returned ePipelineCompileRequired; using whole pipelines for this session\n");
+		}
+	}
 	if (m_graphics.fn_get_shader_info && mesh && stages[3] != nullptr && pipeline.pipeline &&
 	    QueryMeshLdsWgpPadDwords(m_graphics, pipeline.pipeline, *stages[0]) != 0) {
 		MemoryTelemetry::Destroy(m_graphics.device, pipeline.pipeline);
@@ -609,7 +626,7 @@ bool PipelineLibraries::Link(PipelineCache::Pipeline& pipeline, const GraphicsPi
 }
 
 bool PipelineLibraries::Linkable(const GraphicsPipelineKey& key, const Stages& stages) {
-	if (!Eligible(stages)) {
+	if (!Eligible(stages) || MeshLinkBlocked(stages)) {
 		return false;
 	}
 	const auto layouts = Layouts(stages, false);
@@ -705,7 +722,7 @@ bool PipelineLibraries::BuildRecorded(const std::shared_ptr<Library>& library, c
 }
 
 bool PipelineLibraries::PrepareRecorded(const GraphicsPipelineKey& key, const Stages& stages, bool compile) {
-	if (!Eligible(stages)) {
+	if (!Eligible(stages) || MeshLinkBlocked(stages)) {
 		return true;
 	}
 	const auto layouts = Layouts(stages, false);
@@ -745,7 +762,7 @@ bool PipelineLibraries::LibrariesOnDisk(const GraphicsPipelineKey& key, const St
                                         uint64_t* pre_hash, uint64_t* frag_hash) {
 	if (pre_hash != nullptr) *pre_hash = 0;
 	if (frag_hash != nullptr) *frag_hash = 0;
-	if (!PipelineBinariesUsable(m_graphics) || !Eligible(stages)) return false;
+	if (!PipelineBinariesUsable(m_graphics) || !Eligible(stages) || MeshLinkBlocked(stages)) return false;
 	const auto layouts = Layouts(stages, native, false);
 	if (!layouts.Valid()) return false;
 	const auto on_disk = [&](PipelineLibraryPart part, uint64_t* out_hash) {
@@ -762,7 +779,7 @@ bool PipelineLibraries::ReadyBinaryHashes(const GraphicsPipelineKey& key, const 
                                           uint64_t& pre_hash, uint64_t& frag_hash) {
 	pre_hash  = 0;
 	frag_hash = 0;
-	if (!PipelineBinariesUsable(m_graphics) || !Eligible(stages)) return false;
+	if (!PipelineBinariesUsable(m_graphics) || !Eligible(stages) || MeshLinkBlocked(stages)) return false;
 	const auto layouts = Layouts(stages, native, true);
 	if (!layouts.Valid()) return false;
 	const auto pre_key  = LibraryPartKey(PipelineLibraryPart::PreRasterization, key, stages,
@@ -784,7 +801,7 @@ bool PipelineLibraries::PrepareStage(const GraphicsPipelineKey& key, const Stage
                                      uint64_t* binary_hash, bool* built) {
 	if (binary_hash != nullptr) *binary_hash = 0;
 	if (built != nullptr) *built = false;
-	if (!StagePart(key, stages)) {
+	if (!StagePart(key, stages) || MeshLinkBlocked(stages)) {
 		return true;
 	}
 	const bool fragment = stages[0] == nullptr;
@@ -811,7 +828,7 @@ bool PipelineLibraries::PrepareStage(const GraphicsPipelineKey& key, const Stage
 bool PipelineLibraries::StageOnDisk(const GraphicsPipelineKey& key, const Stages& stages, bool native,
                                     uint64_t* binary_hash) {
 	if (binary_hash != nullptr) *binary_hash = 0;
-	if (!StagePart(key, stages) || !PipelineBinariesUsable(m_graphics)) {
+	if (!StagePart(key, stages) || MeshLinkBlocked(stages) || !PipelineBinariesUsable(m_graphics)) {
 		return false;
 	}
 	const bool fragment = stages[0] == nullptr;
@@ -870,7 +887,7 @@ bool PipelineLibraries::HasPendingOptimized(const GraphicsPipelineKey& key) {
 }
 
 void PipelineLibraries::Prepare(const GraphicsPipelineKey& key, const Stages& stages, bool native) {
-	if (!Eligible(stages)) {
+	if (!Eligible(stages) || MeshLinkBlocked(stages)) {
 		return;
 	}
 	constexpr uint64_t AheadPipelineByteCap = 280ull << 20u;
@@ -907,7 +924,7 @@ void PipelineLibraries::BuildIfQueued(const std::shared_ptr<Library>& library) {
 }
 
 void PipelineLibraries::PrepareNow(const GraphicsPipelineKey& key, const Stages& stages, bool native) {
-	if (!Eligible(stages)) {
+	if (!Eligible(stages) || MeshLinkBlocked(stages)) {
 		return;
 	}
 	constexpr uint64_t AheadPipelineByteCap = 280ull << 20u;

@@ -8021,7 +8021,8 @@ bool PipelineCache::CreateGraphicsPipelineNow(Pipeline& pipeline, const Graphics
 	                    (m_graphics.pipeline_cache_lookup_enabled && m_driver_cache != nullptr);
 	const bool link_cached = probe == GraphicsProbe::CachedLibraries;
 	const bool linked = probe != GraphicsProbe::Whole && (!link_cached || cached) &&
-	                    m_libraries != nullptr && PipelineLibraries::Eligible(stages);
+	                    m_libraries != nullptr && PipelineLibraries::Eligible(stages) &&
+	                    !m_libraries->MeshLinkBlocked(stages);
 	if (!cached && !linked) {
 		return false;
 	}
@@ -8075,7 +8076,8 @@ bool PipelineCache::CreateGraphicsPipelineFast(Pipeline& pipeline, const Graphic
 			return true;
 		}
 	}
-	if (m_libraries->Link(pipeline, key, stages)) {
+	const bool mesh_blocked = m_libraries->MeshLinkBlocked(stages);
+	if (!mesh_blocked && m_libraries->Link(pipeline, key, stages)) {
 		if (queue_optimized != nullptr) {
 			*queue_optimized = true;
 		} else {
@@ -8083,7 +8085,7 @@ bool PipelineCache::CreateGraphicsPipelineFast(Pipeline& pipeline, const Graphic
 		}
 		return true;
 	}
-	route = "whole-failed-link";
+	route = mesh_blocked ? "whole-mesh-unlinked" : "whole-failed-link";
 	NoteDriverCacheWritten(false);
 	NotePipelineBinarySaved(false);
 	bool       restored = false;
