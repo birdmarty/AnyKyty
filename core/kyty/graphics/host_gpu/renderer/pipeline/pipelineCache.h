@@ -675,6 +675,9 @@ public:
 	void Save();
 	void FlushDriverCache();
 	static bool HasStartupPipelineData();
+	static constexpr uint32_t NoRank          = UINT32_MAX;
+	static constexpr uint32_t ArchiveRankBase = NoRank - 255u;
+	static constexpr uint32_t MappedRank      = ArchiveRankBase - 1u;
 	bool WaitForStartupManifest(std::chrono::milliseconds timeout, uint32_t& done, uint32_t& total,
 	                            bool& memory_paused, std::string* strict_failure = nullptr);
 	void FlushManifestRecording();
@@ -1714,8 +1717,6 @@ private:
 	std::unique_ptr<UseOrder, UseOrderDeleter> m_use_order;
 	void OpenUseOrder(const std::filesystem::path& path);
 	void NoteUse(Pipeline& pipeline, std::span<const ShaderModule* const> stages);
-	static constexpr uint32_t NoRank     = UINT32_MAX;
-	static constexpr uint32_t MappedRank = NoRank - 1;
 	[[nodiscard]] uint32_t    UseRank(uint64_t program_hash) const;
 };
 

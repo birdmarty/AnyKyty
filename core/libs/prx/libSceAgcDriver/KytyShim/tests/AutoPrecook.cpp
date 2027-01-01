@@ -296,6 +296,74 @@ void TestReceiptAndNeeded(const fs::path& dir) {
 	      "Unity .resS classified as media skip");
 	Check(ClassifyAutoPrecookRawFile("intro.bk2", 2ull << 30u) == AutoPrecookFileTier::SkipMedia,
 	      "Bink video classified as media skip");
+	Check(UnrealArchivePriorityTier("game/content/shaderarchive-global-sf_ps5.ushaderbytecode") == 0u,
+	      "Unreal global shader archive gets priority tier 0");
+	Check(UnrealArchivePriorityTier("game/content/shaderarchive-game_chunk0-sf_ps5.ushaderbytecode") == 1u,
+	      "Unreal chunk0 shader archive gets priority tier 1");
+	Check(UnrealArchivePriorityTier("game/content/shaderarchive-game-sf_ps5.ushaderbytecode") == 1u,
+	      "Unreal unchunked shader archive gets priority tier 1");
+	Check(UnrealArchivePriorityTier("shaderarchive-game_chunk1-sf_ps5.ushaderbytecode") == 2u,
+	      "Unreal chunk1 shader archive gets priority tier 2");
+	Check(UnrealArchivePriorityTier("shaderarchive-game_chunk2-sf_ps5.ushaderbytecode") == 3u,
+	      "Unreal chunk2 shader archive gets priority tier 3");
+	Check(UnrealArchivePriorityTier("shaderarchive-game_chunk999-sf_ps5.ushaderbytecode") == 254u,
+	      "Unreal high chunk index clamps to tier 254");
+	Check(UnrealArchivePriorityTier("content/movies/intro.bk2") == 255u,
+	      "non-archive entry gets priority tier 255");
+	Check(UnrealArchivePriorityTier("Content/Chunks/ShaderArchive-Game_Chunk2-SF_PS5.ushaderbytecode") == 3u,
+	      "directory containing chunks must not shadow chunk index in basename");
+	Check(UnrealArchivePriorityTier("Content\\Chunks\\ShaderArchive-Game_Chunk2-SF_PS5.ushaderbytecode") == 3u,
+	      "backslash directory containing chunks must not shadow chunk index in basename");
+	Check(UnrealArchivePriorityTier("Content/Chunks/ShaderArchive-Chunks_Chunk2-SF_PS5.ushaderbytecode") == 3u,
+	      "non-digit chunk substring in basename must not shadow later chunk index");
+	Check(UnrealArchivePriorityTier("Content/Global-Assets/ShaderArchive-Game_Chunk2-SF_PS5.ushaderbytecode") == 3u,
+	      "global- prefix on directory must not promote chunk archive to tier 0");
+	Check(UnrealArchivePriorityTier("Content/Paks/global.utoc") == 0u,
+	      "IoStore global.utoc gets priority tier 0");
+	Check(UnrealArchivePriorityTier("Content/Paks/global.ucas") == 0u,
+	      "IoStore global.ucas gets priority tier 0");
+	Check(UnrealArchivePriorityTier("Content/Paks/pakchunk0-ps5.pak") == 1u,
+	      "Unreal pakchunk0 .pak gets priority tier 1");
+	Check(UnrealArchivePriorityTier("Content/Paks/pakchunk2-ps5.utoc") == 3u,
+	      "Unreal pakchunk2 .utoc gets priority tier 3");
+	Check(UnrealArchivePriorityTier("Content/Paks/pakchunk5-ps5.ucas") == 6u,
+	      "Unreal pakchunk5 .ucas gets priority tier 6");
+	Check(UnrealArchivePriorityTier("Content/Paks/base.pak") == 1u,
+	      "Unreal unchunked .pak gets priority tier 1");
+	Check(UnrealArchivePriorityTier("ShaderArchive-Game-SF_PS5.ushaderbytecode",
+	                                UnrealArchivePriorityTier("Content/Paks/pakchunk2-ps5.pak")) == 3u,
+	      "unchunked inner shader archive inherits outer pak chunk tier");
+	Check(UnrealArchivePriorityTier("ShaderArchive-Global-SF_PS5.ushaderbytecode",
+	                                UnrealArchivePriorityTier("Content/Paks/pakchunk2-ps5.pak")) == 0u,
+	      "explicit global inner shader archive keeps tier 0 inside chunked pak");
+	Check(UnrealArchivePriorityTier("ShaderArchive-Game_Chunk0-SF_PS5.ushaderbytecode",
+	                                UnrealArchivePriorityTier("Content/Paks/pakchunk2-ps5.pak")) == 1u,
+	      "explicit chunk0 inner shader archive keeps tier 1 inside chunked pak");
+	Check(PipelineCache::MappedRank < PipelineCache::ArchiveRankBase,
+	      "MappedRank must sort before ArchiveRankBase");
+	Check(PipelineCache::ArchiveRankBase + 254u < PipelineCache::NoRank,
+	      "highest archive tier must sort before NoRank");
+	Check(ResolveProgramUseRank(false, 0u, false, 0u, PipelineCache::MappedRank,
+	                            PipelineCache::ArchiveRankBase, PipelineCache::NoRank) ==
+	          PipelineCache::ArchiveRankBase,
+	      "tier 0 resolves to ArchiveRankBase + 0");
+	Check(ResolveProgramUseRank(false, 0u, false, 3u, PipelineCache::MappedRank,
+	                            PipelineCache::ArchiveRankBase, PipelineCache::NoRank) ==
+	          PipelineCache::ArchiveRankBase + 3u,
+	      "tier 3 resolves to ArchiveRankBase + 3");
+	Check(ResolveProgramUseRank(false, 0u, false, 255u, PipelineCache::MappedRank,
+	                            PipelineCache::ArchiveRankBase, PipelineCache::NoRank) ==
+	          PipelineCache::NoRank,
+	      "tier 255 resolves to NoRank");
+	Check(ResolveProgramUseRank(false, 0u, true, 3u, PipelineCache::MappedRank,
+	                            PipelineCache::ArchiveRankBase, PipelineCache::NoRank) ==
+	          PipelineCache::MappedRank,
+	      "mapped shader promotes archive tier rank to MappedRank");
+	Check(ResolveProgramUseRank(true, 7u, true, 3u, PipelineCache::MappedRank,
+	                            PipelineCache::ArchiveRankBase, PipelineCache::NoRank) == 7u,
+	      "listed use-order rank wins over MappedRank and archive tier");
+	Check(PipelineCache::ArchiveRankBase + 3u > PipelineCache::MappedRank,
+	      "unmapped archive tier rank remains above MappedRank promotion threshold");
 
 	const fs::path stale_path = StaleComputePath(cache_dir, stem);
 	const std::unordered_set<uint64_t> stale_ids {0x1111111111111111ull, 0xabcdef0123456789ull};

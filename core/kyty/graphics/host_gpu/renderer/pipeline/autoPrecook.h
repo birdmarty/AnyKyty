@@ -9,6 +9,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -51,6 +52,17 @@ bool WriteAutoPrecookReceipt(const std::filesystem::path& path, const AutoPrecoo
                                                  uint64_t skipped_media, uint64_t read_failures);
 
 [[nodiscard]] AutoPrecookFileTier ClassifyAutoPrecookRawFile(const std::filesystem::path& path, uint64_t file_size);
+
+[[nodiscard]] uint8_t UnrealArchivePriorityTier(std::string_view entry_name, uint8_t container_tier = 255u);
+
+[[nodiscard]] inline uint32_t ResolveProgramUseRank(bool has_listed_rank, uint32_t listed_rank, bool is_mapped,
+                                                    uint8_t archive_tier, uint32_t mapped_rank,
+                                                    uint32_t archive_rank_base, uint32_t no_rank) {
+	if (has_listed_rank) return listed_rank;
+	if (is_mapped) return mapped_rank;
+	if (archive_tier < 255u) return archive_rank_base + archive_tier;
+	return no_rank;
+}
 
 [[nodiscard]] std::filesystem::path StaleComputePath(const std::filesystem::path& cache_dir, const std::string& stem);
 [[nodiscard]] std::unordered_set<uint64_t> ReadStaleComputeIdentities(const std::filesystem::path& path,
